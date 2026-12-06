@@ -1,0 +1,4227 @@
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// backend/engine.ts
+var engine_exports = {};
+__export(engine_exports, {
+  onRequest: () => onRequest
+});
+module.exports = __toCommonJS(engine_exports);
+
+// shared/billy.ts
+function xContext(appId) {
+  const json2 = JSON.stringify({ uiMode: "search", app: { id: appId } });
+  return btoa(json2);
+}
+function kqlRequest(prompt, datasets, currentKqlQuery, fields = []) {
+  return {
+    messages: [{ role: "user", content: prompt }],
+    datasets: datasets.map((id) => ({ id })),
+    fieldDescriptions: Object.fromEntries(fields.slice(0, 200).map((f) => [f, {}])),
+    currentKqlQuery
+  };
+}
+function replyText(body) {
+  const t = body.trim();
+  if (!t)
+    return "";
+  const pick = (o) => {
+    if (!o || typeof o !== "object")
+      return typeof o === "string" ? o : void 0;
+    const r = o;
+    const delta = r.delta;
+    const choice = r.choices?.[0];
+    const v = r.content ?? r.text ?? r.kql ?? r.query ?? r.translatedQuery ?? delta?.content ?? choice?.message?.content ?? choice?.delta?.content;
+    return typeof v === "string" ? v : void 0;
+  };
+  try {
+    const one = pick(JSON.parse(t));
+    if (one !== void 0)
+      return one;
+  } catch {
+  }
+  let out = "";
+  for (const raw of t.split("\n")) {
+    const line = raw.replace(/^data:\s*/, "").trim();
+    if (!line || line === "[DONE]")
+      continue;
+    try {
+      out += pick(JSON.parse(line)) ?? "";
+    } catch {
+    }
+  }
+  return out || t;
+}
+function cleanKql(text) {
+  let k = text.trim();
+  const fence = /```(?:kql|kusto)?\s*\n?([\s\S]*?)```/i.exec(k);
+  if (fence)
+    k = fence[1].trim();
+  return k.replace(/^cribl\s*\|\s*/i, "").trim();
+}
+
+// shared/api.ts
+var ApiError = class extends Error {
+  constructor(status, message, retryAfterMs2) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    if (retryAfterMs2 !== void 0)
+      this.retryAfterMs = retryAfterMs2;
+  }
+};
+var SEARCH_GROUP = "default_search";
+function isTerminalJobStatus(s) {
+  return s === "completed" || s === "failed" || s === "canceled";
+}
+function toEngine(e) {
+  return {
+    id: String(e.id),
+    tierSize: typeof e.tierSize === "string" ? e.tierSize : void 0,
+    status: typeof e.status === "string" ? e.status.toLowerCase() : void 0,
+    description: typeof e.description === "string" ? e.description : void 0,
+    deleting: typeof e.deletionStartedAt === "number" && e.deletionStartedAt > 0
+  };
+}
+var LAKEHOUSE_TYPES = /^(cribl_search|cribl_local)$/i;
+var MIGRATABLE_TYPES = /^(cribl_lake|s3|aws_s3|s3_.*|cribl_lake_.*)$/i;
+var CallBudget = class {
+  constructor(limit, opts = {}) {
+    this.used = 0;
+    this.limit = limit;
+    this.hard = !!opts.hard;
+  }
+  get remaining() {
+    return this.limit - this.used;
+  }
+  take() {
+    if (this.hard && this.used >= this.limit) {
+      throw new ApiError(429, `This request used its ${this.limit} Cribl API calls. Try again in a minute; the app shares its call limit with the run engine.`);
+    }
+    this.used++;
+  }
+};
+async function toError(res) {
+  const text = await res.text().catch(() => "");
+  let message = text;
+  try {
+    const body = JSON.parse(text);
+    if (body?.message)
+      message = body.message;
+    else if (typeof body?.error === "string")
+      message = body.error;
+    const details = body?.details ?? body?.errors;
+    if (details)
+      message = `${message ? `${message} ` : ""}${JSON.stringify(details).slice(0, 400)}`;
+  } catch {
+  }
+  throw new ApiError(res.status, `${message.trim() || "No details returned"} (HTTP ${res.status})`, retryAfterMs(res.headers?.get?.("retry-after") ?? null));
+}
+function retryAfterMs(v, now = Date.now()) {
+  if (!v)
+    return void 0;
+  const secs = Number(v);
+  if (Number.isFinite(secs))
+    return Math.max(0, secs * 1e3);
+  const at = Date.parse(v);
+  return Number.isFinite(at) ? Math.max(0, at - now) : void 0;
+}
+function parseResults(text) {
+  const rows = [];
+  let total;
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t)
+      continue;
+    const obj = JSON.parse(t);
+    if (obj && typeof obj === "object" && "isFinished" in obj && "job" in obj) {
+      const n = obj.totalEventCount ?? obj.persistedEventCount;
+      if (typeof n === "number")
+        total = n;
+    } else {
+      rows.push(obj);
+    }
+  }
+  return { rows, total };
+}
+var ms = (v) => typeof v === "number" && v > 0 ? v : void 0;
+function toJobInfo(item) {
+  const info = item.completionInfo;
+  return {
+    id: String(item.id ?? ""),
+    query: String(item.query ?? ""),
+    earliest: item.earliest,
+    latest: item.latest,
+    status: String(item.status ?? "unknown"),
+    user: typeof item.user === "string" ? item.user : typeof item.userName === "string" ? item.userName : void 0,
+    displayUser: typeof item.displayUsername === "string" && item.displayUsername !== "unknown" ? item.displayUsername : void 0,
+    appId: typeof item.appId === "string" ? item.appId : void 0,
+    appOwned: typeof item.appId === "string" && item.appId !== "" && item.user === item.appId,
+    created: ms(item.timeCreated),
+    started: ms(item.timeStarted),
+    completed: ms(item.timeCompleted),
+    completionInfo: info === void 0 || info === null ? void 0 : typeof info === "string" ? info : JSON.stringify(info),
+    raw: item
+  };
+}
+var CriblApi = class {
+  constructor(fetchFn, base, budget) {
+    this.fetchFn = fetchFn;
+    this.base = base.replace(/\/$/, "");
+    this.budget = budget;
+  }
+  call(path, init) {
+    this.budget?.take();
+    return this.fetchFn(`${this.base}${path}`, init);
+  }
+  jobs(suffix = "") {
+    return `/m/${SEARCH_GROUP}/search/jobs${suffix}`;
+  }
+  job(id, suffix = "") {
+    return this.jobs(`/${encodeURIComponent(id)}${suffix}`);
+  }
+  // ---- Search jobs -------------------------------------------------------------------------------
+  async createJob(query, earliest, latest) {
+    const res = await this.call(this.jobs(), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query, earliest, latest })
+    });
+    if (!res.ok)
+      return toError(res);
+    const id = (await res.json())?.items?.[0]?.id;
+    if (!id)
+      throw new Error("Cribl Search did not return a job id.");
+    return id;
+  }
+  async jobStatus(id) {
+    const res = await this.call(this.job(id, "/status"));
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    return body?.status ?? body?.items?.[0]?.status ?? "unknown";
+  }
+  /** Human-readable failure reason for a finished job, if Cribl reports one. */
+  async jobFailureReason(id) {
+    try {
+      const res = await this.call(this.job(id));
+      if (!res.ok)
+        return void 0;
+      const info = (await res.json())?.items?.[0]?.completionInfo;
+      if (!info)
+        return void 0;
+      return typeof info === "string" ? info : JSON.stringify(info).slice(0, 400);
+    } catch {
+      return void 0;
+    }
+  }
+  /** Total events the job returned, from the results header. */
+  async resultCount(id) {
+    try {
+      const res = await this.call(this.job(id, "/results?limit=1"));
+      if (!res.ok)
+        return void 0;
+      return parseResults(await res.text()).total;
+    } catch {
+      return void 0;
+    }
+  }
+  async results(id, limit) {
+    const res = await this.call(this.job(id, `/results?limit=${limit}`));
+    if (!res.ok)
+      return toError(res);
+    return parseResults(await res.text());
+  }
+  /** Events delivered / dropped by a job's send operator (Cribl.Cloud reports this in job metrics). */
+  async sendMetrics(id) {
+    try {
+      const res = await this.call(this.job(id, "/metrics"));
+      if (!res.ok)
+        return void 0;
+      const body = await res.json();
+      const m = body?.metrics ?? body?.items?.[0]?.metrics ?? body;
+      const sent = m?.sendMetrics?.eventsOut;
+      if (sent === void 0)
+        return void 0;
+      return { sent, dropped: m?.sendMetrics?.droppedEvents };
+    } catch {
+      return void 0;
+    }
+  }
+  /**
+   * Progress counters of a running job, from its metrics: bytes and events read, and events sent.
+   * Undefined when Cribl reports none, so stall detection then stays out of the way.
+   */
+  async jobProgress(id) {
+    try {
+      const res = await this.call(this.job(id, "/metrics"));
+      if (!res.ok)
+        return void 0;
+      const body = await res.json();
+      const m = body?.metrics ?? body?.items?.[0]?.metrics ?? body;
+      const t = m?.totalMetrics ?? {};
+      const nums = [t.bytesIn, t.eventsIn, t.objectsSearched, m?.sendMetrics?.eventsOut].filter((v) => typeof v === "number" && Number.isFinite(v));
+      if (!nums.length)
+        return void 0;
+      return { value: nums.reduce((a, b) => a + b, 0), out: typeof m?.sendMetrics?.eventsOut === "number" ? m.sendMetrics.eventsOut : 0 };
+    } catch {
+      return void 0;
+    }
+  }
+  /**
+   * Events written / dropped by a job's export operator, from the statistics events it returns
+   * instead of results (tee=false). Job send metrics are used only if there are none.
+   */
+  async exportStats(id) {
+    try {
+      const res = await this.call(this.job(id, "/results?limit=10000"));
+      if (res.ok) {
+        const stats = parseExportStats(parseResults(await res.text()).rows);
+        if (stats)
+          return stats;
+      }
+    } catch {
+    }
+    const m = await this.sendMetrics(id);
+    return m && (m.sent ?? 0) > 0 ? m : void 0;
+  }
+  /** Runs a short search and waits for it (UI helpers only; the engine never blocks like this). */
+  async runAndWait(query, earliest, latest, limit, timeoutMs = 9e4, pollMs = 1e3) {
+    const id = await this.createJob(query, earliest, latest);
+    const t0 = Date.now();
+    try {
+      for (; ; ) {
+        const st = await this.jobStatus(id);
+        if (isTerminalJobStatus(st)) {
+          if (st !== "completed")
+            throw new Error(await this.jobFailureReason(id) ?? `The search ${st}.`);
+          break;
+        }
+        if (Date.now() - t0 > timeoutMs)
+          throw new Error(`The search took longer than ${Math.round(timeoutMs / 1e3)} seconds.`);
+        await new Promise((r) => setTimeout(r, pollMs));
+      }
+      return await this.results(id, limit);
+    } catch (e) {
+      await this.cancelJob(id);
+      throw e;
+    }
+  }
+  /** A job's metadata: query, time range, status, timestamps. Fields vary by Cribl version. */
+  async getJob(id) {
+    const res = await this.call(this.job(id));
+    if (!res.ok)
+      return toError(res);
+    const item = (await res.json())?.items?.[0];
+    if (!item)
+      throw new ApiError(404, `Search job ${id} was not found.`);
+    return toJobInfo(item);
+  }
+  /** One page of a job's results, with the total and whether the job is still producing them. */
+  async resultsPage(id, offset, limit) {
+    const res = await this.call(this.job(id, `/results?offset=${offset}&limit=${limit}`));
+    if (!res.ok)
+      return toError(res);
+    const text = await res.text();
+    const parsed = parseResults(text);
+    let finished;
+    const head = text.split("\n").find((l) => l.includes('"isFinished"'));
+    if (head) {
+      try {
+        finished = Boolean(JSON.parse(head).isFinished);
+      } catch {
+      }
+    }
+    return { ...parsed, finished };
+  }
+  /** Search job history visible to the caller, newest first. */
+  async listJobs(opts = {}) {
+    const q = new URLSearchParams({ output: "short", sortExp: "timeCreated", sortDir: "desc", limit: String(opts.limit ?? 50), offset: String(opts.offset ?? 0) });
+    for (const id of opts.ids ?? [])
+      q.append("id", id);
+    const res = await this.call(this.jobs(`?${q}`));
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    const items = Array.isArray(body) ? body : body?.items ?? [];
+    const total = typeof body?.count === "number" ? body.count : typeof body?.totalCount === "number" ? body.totalCount : void 0;
+    return { items: items.map(toJobInfo), total };
+  }
+  /** Removes a job and its stored results from Cribl Search history. 404 counts as done. */
+  async deleteJob(id) {
+    const res = await this.call(this.job(id), { method: "DELETE" });
+    if (!res.ok && res.status !== 404)
+      await toError(res);
+  }
+  /** Asks Cribl to cancel a job. True when it accepted, or the job is already gone or finished. */
+  async cancelJob(id) {
+    try {
+      const res = await this.call(this.job(id, "/cancel"), { method: "POST" });
+      if (res.ok || res.status === 404)
+        return true;
+      if (res.status === 400 || res.status === 409) {
+        const status = await this.jobStatus(id).catch(() => void 0);
+        return !!status && isTerminalJobStatus(status);
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  // ---- Discovery ---------------------------------------------------------------------------------
+  async workerGroups() {
+    const res = await this.call("/products/stream/groups");
+    if (!res.ok)
+      return toError(res);
+    const items = (await res.json())?.items ?? [];
+    return items.filter((g) => g.id && !g.isFleet && !g.isSearch && !g.onPrem).map((g) => ({ id: String(g.id), name: String(g.name || g.id) }));
+  }
+  // ---- Stream: Cribl HTTP Source, Destinations, Routes, commit and deploy (shared/streamRouting.ts)
+  gp(group, rest) {
+    return `/m/${encodeURIComponent(group)}${rest}`;
+  }
+  /** A group's Source by id, or undefined when it doesn't exist. */
+  async streamInput(group, id) {
+    const res = await this.call(this.gp(group, `/system/inputs/${encodeURIComponent(id)}`));
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const item = (await res.json())?.items?.[0];
+    if (!item)
+      return void 0;
+    const { status: _status, ...conf } = item;
+    return conf;
+  }
+  /** Replaces a Source (Cribl removes omitted fields, so pass the whole object). */
+  async saveStreamInput(group, input) {
+    const res = await this.call(this.gp(group, `/system/inputs/${encodeURIComponent(String(input.id))}`), {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input)
+    });
+    if (!res.ok)
+      return toError(res);
+  }
+  async streamOutputs(group) {
+    const res = await this.call(this.gp(group, "/system/outputs"));
+    if (!res.ok)
+      return toError(res);
+    return ((await res.json())?.items ?? []).map(({ status: _s, ...o }) => o);
+  }
+  /** Creates a Destination, or replaces it when it already exists (idempotent setup). */
+  async putStreamOutput(group, output) {
+    const id = String(output.id);
+    const init = { headers: { "content-type": "application/json" }, body: JSON.stringify(output) };
+    const res = await this.call(this.gp(group, "/system/outputs"), { method: "POST", ...init });
+    if (res.ok)
+      return;
+    if (res.status !== 409 && res.status !== 400)
+      return toError(res);
+    const upd = await this.call(this.gp(group, `/system/outputs/${encodeURIComponent(id)}`), { method: "PATCH", ...init });
+    if (!upd.ok)
+      return toError(upd);
+  }
+  /** Deletes one of the app's own Destinations (search_splitter_*). Missing counts as deleted. */
+  async deleteStreamOutput(group, id) {
+    if (!id.startsWith("search_splitter_"))
+      throw new Error(`Refusing to delete Destination ${id}: the app only deletes its own.`);
+    const res = await this.call(this.gp(group, `/system/outputs/${encodeURIComponent(id)}`), { method: "DELETE" });
+    if (res.status === 404)
+      return;
+    if (!res.ok)
+      return toError(res);
+  }
+  async streamPipelineExists(group, id) {
+    const res = await this.call(this.gp(group, `/pipelines/${encodeURIComponent(id)}`));
+    if (res.status === 404)
+      return false;
+    if (!res.ok)
+      return toError(res);
+    return ((await res.json())?.items ?? []).length > 0;
+  }
+  async routesTable(group) {
+    const res = await this.call(this.gp(group, "/routes/default"));
+    if (!res.ok)
+      return toError(res);
+    const t = (await res.json())?.items?.[0];
+    if (!t || !Array.isArray(t.routes))
+      throw new ApiError(502, `Worker Group ${group} returned no Routing table.`);
+    return t;
+  }
+  /** Replaces the whole Routing table (Cribl removes routes left out, so pass every route). */
+  async saveRoutesTable(group, table) {
+    const res = await this.call(this.gp(group, "/routes/default"), {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(table)
+    });
+    if (!res.ok)
+      return toError(res);
+  }
+  /** Uncommitted changes in a group's config. Undefined when versioning isn't available. */
+  async versionStatus(group) {
+    const res = await this.call(this.gp(group, "/version/status"));
+    if (res.status === 404 || res.status === 501)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    return (await res.json())?.items?.[0];
+  }
+  /** Commits only the given files in the group (effective config). Returns the commit id, or
+   * undefined when there was nothing to commit. */
+  async commitFiles(group, files, message) {
+    const res = await this.call("/version/commit", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message, group, effective: true, files })
+    });
+    if (!res.ok)
+      return toError(res);
+    const c = (await res.json())?.items?.[0]?.commit;
+    return typeof c === "string" && c ? c : void 0;
+  }
+  /** Deploys a commit to a Stream Worker Group (POST; the older PATCH form as a fallback). */
+  async deployGroup(group, version) {
+    const path = `/products/stream/groups/${encodeURIComponent(group)}/deploy`;
+    const init = { headers: { "content-type": "application/json" }, body: JSON.stringify({ version }) };
+    const res = await this.call(path, { method: "POST", ...init });
+    if (res.ok)
+      return;
+    if (res.status !== 404 && res.status !== 405)
+      return toError(res);
+    const old = await this.call(path, { method: "PATCH", ...init });
+    if (old.ok)
+      return;
+    if (old.status !== 404 && old.status !== 405)
+      return toError(old);
+    const legacy = await this.call(`/master/groups/${encodeURIComponent(group)}/deploy`, { method: "PATCH", ...init });
+    if (!legacy.ok)
+      return toError(legacy);
+  }
+  /** The config version a group runs. */
+  async groupConfigVersion(group) {
+    const res = await this.call(`/products/stream/groups/${encodeURIComponent(group)}/configVersion`);
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const v = (await res.json())?.items?.[0];
+    return typeof v === "string" ? v : void 0;
+  }
+  // ---- Notification targets and saved searches (run alerts, shared/notify.ts) --------------------
+  /** Every notification target (all types; pickableTargets filters them). Empty when none exist. */
+  async notificationTargets() {
+    const res = await this.call("/notification-targets");
+    if (res.status === 404)
+      return [];
+    if (!res.ok)
+      return toError(res);
+    const items = (await res.json())?.items ?? [];
+    return items.filter((t) => t.id).map((t) => ({ id: String(t.id), type: String(t.type ?? "") }));
+  }
+  /** Creates a notification target. Throws when Cribl refuses it; 409 means the ID is taken. */
+  async createNotificationTarget(body) {
+    const res = await this.call("/notification-targets", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (res.status === 409)
+      throw new ApiError(409, `A notification target named ${String(body.id)} already exists.`);
+    if (!res.ok)
+      return toError(res);
+  }
+  /** A saved search, or undefined when it doesn't exist. Includes its notifications under
+   * schedule.notifications.items. */
+  async getSavedSearch(id) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/saved/${encodeURIComponent(id)}`);
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    return (body?.items ?? [body])[0];
+  }
+  /** Creates a saved search. Returns false if it already existed. */
+  async createSavedSearch(body) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/saved`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (res.status === 409)
+      return false;
+    if (!res.ok)
+      return toError(res);
+    return true;
+  }
+  /** Adds a notification to a saved search. Returns false if one with that id already existed. */
+  async createSavedSearchNotification(savedId, body) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/saved/${encodeURIComponent(savedId)}/notifications`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (res.status === 409)
+      return false;
+    if (!res.ok)
+      return toError(res);
+    return true;
+  }
+  // ---- Lake datasets -----------------------------------------------------------------------------
+  datasets(lakeId, suffix = "") {
+    return `/products/lake/lakes/${encodeURIComponent(lakeId)}/datasets${suffix}`;
+  }
+  /** Creates the dataset. Returns false if it already existed (safe to call again). */
+  /**
+   * Creates a Lake dataset. `searchVersion` sets `searchConfig.searchVersion`; leaving it out lets
+   * Cribl pick its default (v1). Cribl answers 403 to v2 when Search v2 is not licensed or enabled.
+   */
+  async createDataset(lakeId, id, retentionDays, description, searchVersion) {
+    const res = await this.call(this.datasets(lakeId), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, retentionPeriodInDays: retentionDays, description, ...searchVersion ? { searchConfig: { searchVersion } } : {} })
+    });
+    if (res.status === 409)
+      return false;
+    if (res.status === 403 && searchVersion === "v2") {
+      const body = await res.text().catch(() => "");
+      if (/v2|licen/i.test(body)) {
+        throw new Error(`Cribl refused a Search v2 dataset (it needs an Enterprise license with Search v2 turned on). Start the run again with dataset type v1. ${body.slice(0, 200)}`.trim());
+      }
+      throw new Error(`HTTP 403 Forbidden: ${body.slice(0, 300)}`);
+    }
+    if (!res.ok)
+      return toError(res);
+    return true;
+  }
+  async deleteDataset(lakeId, id) {
+    const res = await this.call(this.datasets(lakeId, `/${encodeURIComponent(id)}`), { method: "DELETE" });
+    if (res.status === 404)
+      return;
+    if (!res.ok)
+      return toError(res);
+  }
+  async listDatasets(lakeId) {
+    const res = await this.call(this.datasets(lakeId));
+    if (!res.ok)
+      return toError(res);
+    const items = (await res.json())?.items ?? [];
+    return items.filter((d) => d.id).map((d) => ({
+      id: String(d.id),
+      description: typeof d.description === "string" ? d.description : void 0,
+      retentionDays: typeof d.retentionPeriodInDays === "number" ? d.retentionPeriodInDays : void 0,
+      deletionStartedAt: typeof d.deletionStartedAt === "number" && d.deletionStartedAt > 0 ? d.deletionStartedAt : void 0
+    }));
+  }
+  // ---- Lakehouse engines ------------------------------------------------------------------------
+  /** Every lakehouse engine, with its size and status (provisioning, ready, failed, …). */
+  /** Usage Groups visible to the caller (all of them for a Search Admin, else only their own). */
+  async listUsageGroups() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/usage-groups`);
+    if (!res.ok)
+      return toError(res);
+    const items = (await res.json())?.items ?? [];
+    return items.filter((g) => g && typeof g.id === "string").map((g) => ({ ...g, rules: g.rules ?? {} }));
+  }
+  /** Replaces a Usage Group (the endpoint takes the complete group). Needs Search Admin. */
+  async updateUsageGroup(g) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/usage-groups/${encodeURIComponent(g.id)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(g)
+    });
+    if (!res.ok)
+      return toError(res);
+    return (await res.json().catch(() => void 0))?.items?.[0];
+  }
+  async listEngines() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/local_search/engines`);
+    if (!res.ok)
+      return toError(res);
+    const items = (await res.json())?.items ?? [];
+    return items.filter((e) => typeof e.id === "string" && e.id).map(toEngine).sort((a, b) => a.id.localeCompare(b.id));
+  }
+  async getEngine(id) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/local_search/engines/${encodeURIComponent(id)}`);
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const item = (await res.json())?.items?.[0];
+    return item ? toEngine(item) : void 0;
+  }
+  /** Starts provisioning an engine. Returns false if one with that ID already exists. Billed by size. */
+  async createEngine(id, tierSize, description) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/local_search/engines`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, tierSize, description })
+    });
+    if (res.status === 409)
+      return false;
+    if (!res.ok) {
+      const text = await res.clone().text().catch(() => "");
+      if (res.status === 400 && /already exists/i.test(text))
+        return false;
+      return toError(res);
+    }
+    return true;
+  }
+  /** Creates a Lakehouse (Search) dataset on `engine`. Returns false if it already exists. */
+  async createSearchDataset(id, engine, retentionDays, description) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, provider: "lakehouse", type: "cribl_search", engine, retentionPeriod: retentionDays, description })
+    });
+    if (res.status === 409)
+      return false;
+    if (!res.ok) {
+      const text = await res.clone().text().catch(() => "");
+      if (res.status === 400 && /already exists/i.test(text))
+        return false;
+      return toError(res);
+    }
+    return true;
+  }
+  // ---- Search datasets and Dataset Intelligence ----------------------------------------------------
+  /** Every Search dataset the caller can read, with Dataset Intelligence status where available. */
+  async searchDatasets() {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets?datasetIntelligence=1`);
+    if (!res.ok)
+      return toError(res);
+    const items = (await res.json())?.items ?? [];
+    return items.filter((d) => typeof d.id === "string" && d.id).map((d) => {
+      const type = typeof d.type === "string" ? d.type : void 0;
+      return {
+        id: String(d.id),
+        type,
+        provider: typeof d.provider === "string" ? d.provider : void 0,
+        description: typeof d.description === "string" ? d.description : void 0,
+        lakehouse: !!type && LAKEHOUSE_TYPES.test(type),
+        migratable: !!type && MIGRATABLE_TYPES.test(type),
+        intelligenceEnabled: typeof d.intelligenceEnabled === "boolean" ? d.intelligenceEnabled : void 0,
+        engine: typeof d.engine === "string" ? d.engine : void 0
+      };
+    }).sort((a, b) => a.id.localeCompare(b.id));
+  }
+  /** Deletes a Search (Lakehouse) dataset with all of its data. Cannot be undone. */
+  async deleteSearchDataset(id) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.status === 404)
+      return;
+    if (!res.ok)
+      return toError(res);
+  }
+  // ---- Billy (Cribl AI Copilot); see shared/billy.ts ---------------------------------------------
+  /** Plain English to KQL with Billy's KQL assistant. */
+  async billyKql(prompt, datasets, currentQuery, fields, appId, signal) {
+    const res = await this.call("/ai/q/kql", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json", "x-context": xContext(appId) },
+      body: JSON.stringify(kqlRequest(prompt, datasets, currentQuery, fields)),
+      signal
+    });
+    if (!res.ok)
+      return toError(res);
+    return cleanKql(replyText(await res.text()));
+  }
+  /** One conversation turn with a Billy chat agent. Returns the assistant's text. */
+  async billyChat(agent, messages, sessionId, appId, signal) {
+    const res = await this.call(`/ai/q/agents/${encodeURIComponent(agent)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, application/x-ndjson, text/event-stream", "x-context": xContext(appId) },
+      body: JSON.stringify({ messages, sessionId, turnId: newUuid(), stream: false, tools: [] }),
+      signal
+    });
+    if (!res.ok)
+      return toError(res);
+    return replyText(await res.text());
+  }
+  intelligence(datasetId) {
+    return `/ai/settings/dataset-intelligence/${encodeURIComponent(datasetId)}`;
+  }
+  /** The Dataset Intelligence file, or undefined when none has been generated. */
+  async getIntelligence(datasetId) {
+    const res = await this.call(this.intelligence(datasetId));
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const b = await res.json();
+    return { status: b?.status ?? "processing", content: b?.content, failureReason: b?.failureReason };
+  }
+  /** Starts the Dataset Intelligence agent (about 2-3 minutes). Returns false when a run is already in progress. */
+  async enableIntelligence(datasetId) {
+    const res = await this.call(this.intelligence(datasetId), { method: "POST" });
+    if (res.status === 409)
+      return false;
+    if (!res.ok)
+      return toError(res);
+    return true;
+  }
+  /** Removes the Dataset Intelligence file (turns it off). */
+  async disableIntelligence(datasetId) {
+    const res = await this.call(this.intelligence(datasetId), { method: "DELETE" });
+    if (!res.ok && res.status !== 404)
+      return toError(res);
+  }
+};
+function parseExportStats(rows) {
+  const num = (r, re) => {
+    for (const [k, v] of Object.entries(r)) {
+      if (re.test(k) && typeof v === "number" && Number.isFinite(v))
+        return v;
+      if (re.test(k) && typeof v === "string" && /^\d+$/.test(v))
+        return Number(v);
+    }
+    return void 0;
+  };
+  let sum = 0;
+  let dropped;
+  let seen = false;
+  let deltas = false;
+  let totals = 0;
+  for (const r of rows) {
+    const delta = num(r, /^eventsOut$/);
+    const total = num(r, /^totalEventsOut$/);
+    if (delta === void 0 && total === void 0)
+      continue;
+    seen = true;
+    if (delta !== void 0) {
+      sum += delta;
+      deltas = true;
+    } else if (/complete|stopped/i.test(String(r.status ?? "")))
+      totals += total;
+    const d = num(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
+    if (d !== void 0)
+      dropped = Math.max(dropped ?? 0, d);
+  }
+  if (seen)
+    return { sent: deltas ? sum : totals, dropped };
+  for (const r of rows) {
+    const sent = num(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
+    if (sent === void 0)
+      continue;
+    return { sent, dropped: num(r, /^(events_?dropped|dropped(_?events)?)$/i) };
+  }
+  return void 0;
+}
+function newUuid() {
+  const c = globalThis.crypto;
+  if (c?.randomUUID)
+    return c.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
+    const r = Math.random() * 16 | 0;
+    return (ch === "x" ? r : r & 3 | 8).toString(16);
+  });
+}
+
+// shared/chunking.ts
+function countChunks(earliest, latest, size) {
+  if (!(size > 0) || !(latest > earliest))
+    return 0;
+  return Math.ceil((latest - earliest) / size);
+}
+function planChunks(earliest, latest, size) {
+  const n = countChunks(earliest, latest, size);
+  const chunks = [];
+  for (let i = 0; i < n; i++) {
+    const start = earliest + i * size;
+    chunks.push({
+      id: `c${i + 1}`,
+      earliest: start,
+      latest: Math.min(start + size, latest),
+      status: "pending",
+      attempts: 0
+    });
+  }
+  return chunks;
+}
+function launchOrder(chunks, order) {
+  const sorted = [...chunks].sort((a, b) => a.earliest - b.earliest);
+  return order === "newest" ? sorted.reverse() : sorted;
+}
+function splitChunk(chunk, minSeconds) {
+  const width = chunk.latest - chunk.earliest;
+  const mid = chunk.earliest + Math.floor(width / 2);
+  if (mid - chunk.earliest < minSeconds || chunk.latest - mid < minSeconds)
+    return void 0;
+  const base = { status: "pending", attempts: 0, splitFrom: chunk.id };
+  return [
+    { ...base, id: `${chunk.id}a`, earliest: chunk.earliest, latest: mid },
+    { ...base, id: `${chunk.id}b`, earliest: mid, latest: chunk.latest }
+  ];
+}
+function leafChunks(chunks) {
+  return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
+}
+function isUnstarted(c) {
+  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId;
+}
+function replanUnstarted(chunks, size, prefix) {
+  if (!(size > 0))
+    return { chunks, removed: 0, added: 0 };
+  const leaves = leafChunks(chunks);
+  const stretches = [];
+  let cur;
+  for (const c of leaves) {
+    if (isUnstarted(c) && cur && cur.latest === c.earliest) {
+      cur.latest = c.latest;
+      cur.ids.add(c.id);
+    } else if (isUnstarted(c)) {
+      cur = { earliest: c.earliest, latest: c.latest, ids: /* @__PURE__ */ new Set([c.id]) };
+      stretches.push(cur);
+    } else
+      cur = void 0;
+  }
+  const drop = new Set(stretches.flatMap((s) => [...s.ids]));
+  const taken = new Set(chunks.map((c) => c.id));
+  let n = 0;
+  const nextId = () => {
+    let id;
+    do
+      id = `${prefix}${++n}`;
+    while (taken.has(id));
+    taken.add(id);
+    return id;
+  };
+  const added = [];
+  for (const s of stretches)
+    for (const c of planChunks(s.earliest, s.latest, size))
+      added.push({ ...c, id: nextId() });
+  const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
+  return { chunks: out, removed: drop.size, added: added.length };
+}
+
+// shared/types.ts
+var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", "xlarge", "2xlarge"];
+var DEFAULT_SETTINGS = {
+  engine: "auto",
+  defaultConcurrency: 2,
+  maxConcurrency: 8,
+  retries: 2,
+  pollIntervalSeconds: 3,
+  backendPollSeconds: 10,
+  jobTimeoutMinutes: 60,
+  defaultRowLimit: 5e4,
+  defaultTimeZone: "local",
+  lakeId: "default",
+  cacheRetentionDays: 7,
+  exportClause: "export to lake {dataset}",
+  sendGroup: "default",
+  maxChunks: 1e3,
+  keepRuns: 100,
+  approvalBytes: 1e12,
+  approvalSearchHours: 24
+};
+var CACHE_DATASET_PREFIX = "SearchChunker2_Cache_";
+
+// shared/tags.ts
+var MAX_TAGS = 20;
+var TAG_TOKENS = ["{YYmmddHH}", "{YYYYmmddHH}", "{YYYYmmdd}", "{run}"];
+var TAG_VALUE = /^[A-Za-z0-9_.:\-{}]{1,128}$/;
+function resolveTag(template, atMs, runId) {
+  const iso = new Date(atMs).toISOString();
+  const ymdh = iso.slice(0, 13).replace(/[-T]/g, "");
+  return template.replace(/\{YYYYmmddHH\}/g, ymdh).replace(/\{YYmmddHH\}/g, ymdh.slice(2)).replace(/\{YYYYmmdd\}/g, ymdh.slice(0, 8)).replace(/\{run\}/g, runId);
+}
+function resolveTags(tags, atMs, runId) {
+  return { ...tags, values: [...new Set(tags.templates.map((t) => resolveTag(t.trim(), atMs, runId)).filter(Boolean))] };
+}
+function validateTags(tags) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tags.field))
+    return `"${tags.field}" is not a valid field name for tags. Use letters, digits and underscores.`;
+  if (["_time", "_raw", "sc_run", "sc_try"].includes(tags.field))
+    return `"${tags.field}" can't hold tags; choose another field name.`;
+  if (tags.templates.length > MAX_TAGS)
+    return `Use at most ${MAX_TAGS} tags.`;
+  const bad = tags.templates.find((t) => !TAG_VALUE.test(t.trim()));
+  if (bad !== void 0)
+    return `Tag "${bad}" can contain only letters, digits, _ . : - and tokens such as {YYmmddHH}, up to 128 characters.`;
+  const token = tags.templates.flatMap((t) => t.match(/\{[^}]*\}/g) ?? []).find((t) => !TAG_TOKENS.includes(t));
+  if (token)
+    return `Unknown token ${token}. Use ${TAG_TOKENS.join(", ")}.`;
+  return void 0;
+}
+function tagsStage(tags) {
+  const values = tags?.values ?? [];
+  if (!tags || !values.length)
+    return void 0;
+  return `extend ${tags.field}=pack_array(${values.map((v) => JSON.stringify(v)).join(", ")})`;
+}
+
+// shared/query.ts
+var ENGINE_ID = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+var CUSTOM_URL_GROUP = "__url__";
+var IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+var GROUP_ID = /^[A-Za-z0-9_.-]+$/;
+var DATASET_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,511}$/;
+var RESERVED_FIELDS = ["_time", "sc_run", "sc_try", "sc_route"];
+var MARKER_FIELD = "sc_route";
+function markerFor(runId, key) {
+  return `${runId}_${key}`;
+}
+function shortHash(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+function sharedRouteKey(group, outputs) {
+  return `shared_${shortHash(`${group || "default"}|${[...outputs].sort().join(",")}`)}`;
+}
+function targetMarker(target, runId, key) {
+  const r = target.routing;
+  return r?.mode === "route" && r.reuse ? sharedRouteKey(target.group, r.outputs) : markerFor(runId, key);
+}
+function markerStage(target, runId, key) {
+  return target.routing ? ` | extend ${MARKER_FIELD}=${kqlString(targetMarker(target, runId, key))}` : "";
+}
+var kqlString = (value) => JSON.stringify(value);
+function trimTrailingPipe(query) {
+  return query.trim().replace(/\|\s*$/, "").trim();
+}
+function trimLeadingPipe(clause) {
+  return clause.trim().replace(/^\|\s*/, "").trim();
+}
+function endsWithSend(query) {
+  return /\|\s*send\b[^|]*$/i.test(query);
+}
+function checkQuery(query, delivery) {
+  const q = query.trim();
+  const issues = [];
+  if (!q) {
+    issues.push({ level: "error", message: "Enter a KQL query." });
+    return issues;
+  }
+  if (/\b(earliest|latest)\s*=/i.test(q)) {
+    issues.push({
+      level: "warning",
+      message: "The query sets earliest or latest. Each chunk supplies its own time range, so remove these."
+    });
+  }
+  if (endsWithSend(q) && delivery !== "search") {
+    issues.push({
+      level: "error",
+      message: "Remove the send operator from the query. The app adds it from the Delivery settings."
+    });
+  }
+  if (endsWithSend(q) && delivery === "search") {
+    issues.push({
+      level: "warning",
+      message: "This query sends data itself. Retried chunks can deliver events twice. Choose Direct to Stream or Lake cache instead."
+    });
+  }
+  if (/\|\s*export\b/i.test(q) && delivery === "export") {
+    issues.push({ level: "error", message: "Remove the export operator from the query. The app adds it from the Delivery settings." });
+  }
+  if (/\|\s*(export|limit|take)\b/i.test(q) && delivery === "lake") {
+    issues.push({ level: "warning", message: "The Lake cache adds its own export stage. Avoid export, limit or take in the query." });
+  }
+  return issues;
+}
+function validateExtraField(field) {
+  if (!IDENTIFIER.test(field.name))
+    return `"${field.name}" is not a valid field name. Use letters, digits and underscores.`;
+  if (RESERVED_FIELDS.includes(field.name))
+    return `"${field.name}" is reserved by the app.`;
+  return void 0;
+}
+var MAX_ROUTED_OUTPUTS = 10;
+function validateSendTarget(target) {
+  if (target.group === CUSTOM_URL_GROUP) {
+    const url = (target.url ?? "").trim();
+    if (!url)
+      return "Enter the ingest URL of your Cribl HTTP Source.";
+    if (!/^https?:\/\/[^\s"]+$/i.test(url))
+      return "Enter a full URL such as https://in.example.com:10200 (no spaces or quotes).";
+    if (target.routing?.mode === "route")
+      return `Routing to Destinations needs a Worker Group. With a custom URL, choose "I'll set up Stream myself".`;
+    return void 0;
+  }
+  if (target.group && target.group !== "default" && !GROUP_ID.test(target.group))
+    return "The Worker Group id contains invalid characters.";
+  const r = target.routing;
+  if (r?.mode === "route") {
+    if (!r.outputs.length)
+      return `Choose at least one Stream Destination, or choose "I'll set up Stream myself".`;
+    if (r.outputs.length > MAX_ROUTED_OUTPUTS)
+      return `Choose at most ${MAX_ROUTED_OUTPUTS} Stream Destinations.`;
+    if (new Set(r.outputs).size !== r.outputs.length)
+      return "A Stream Destination is listed twice.";
+    if (r.outputs.some((o) => !/^[A-Za-z0-9_.:-]+$/.test(o)))
+      return "A Stream Destination id contains invalid characters.";
+    if (!["remove", "disable", "keep"].includes(r.cleanup))
+      return "Choose what happens to the Route when the run ends.";
+  }
+  return void 0;
+}
+function validateExportTarget(t) {
+  if (!t.datasetId.trim())
+    return `Choose the ${t.kind === "lake" ? "Lake" : "Search"} dataset to export to.`;
+  if (!DATASET_ID.test(t.datasetId))
+    return "Dataset IDs can contain only letters, digits, underscores and hyphens.";
+  if (t.create?.suffix && t.datasetId.length > 501)
+    return "The dataset ID is too long to add the date and hour; shorten it to 501 characters or turn the suffix off.";
+  if (t.kind === "lake" && t.lakeId && !DATASET_ID.test(t.lakeId))
+    return "The Lake ID contains invalid characters.";
+  if (t.create && !(t.create.retentionDays >= 1))
+    return "Retention must be at least one day.";
+  if (t.create && t.kind === "search") {
+    if (!t.create.engineId?.trim())
+      return "Choose the lakehouse engine for the new dataset, or create one.";
+    if (!ENGINE_ID.test(t.create.engineId))
+      return "Engine IDs start with a letter and contain only letters, digits and underscores.";
+    if (t.create.engineId === "main")
+      return "The engine ID main is reserved.";
+    if (t.create.newEngine && !ENGINE_SIZES.includes(t.create.newEngine.tierSize))
+      return "Choose a size for the new engine.";
+    if (t.create.retentionDays > 3650)
+      return "Search datasets keep data for at most 10 years (3650 days).";
+  }
+  if (t.create?.newEngine && t.kind !== "search")
+    return "Only Search dataset exports can create an engine.";
+  return void 0;
+}
+function exportClause(t) {
+  const err = validateExportTarget(t);
+  if (err)
+    throw new Error(err);
+  return `export to ${t.kind} ${t.datasetId}${t.tee ? " tee=true" : ""}`;
+}
+function sendClause(target) {
+  const tee = target.tee ? " tee=true" : "";
+  if (target.group === CUSTOM_URL_GROUP)
+    return `send${tee} ${kqlString((target.url ?? "").trim())}`;
+  if (!target.group || target.group === "default")
+    return `send${tee}`;
+  if (!GROUP_ID.test(target.group))
+    throw new Error(`Invalid Worker Group id: ${target.group}`);
+  return `send${tee} group=${target.group}`;
+}
+function withExtraFields(query, fields, tags) {
+  let q = query;
+  if (fields.length) {
+    for (const f of fields) {
+      const err = validateExtraField(f);
+      if (err)
+        throw new Error(err);
+    }
+    q = `${trimTrailingPipe(q)} | extend ${fields.map((f) => `${f.name}=${kqlString(f.value)}`).join(", ")}`;
+  }
+  const t = tagsStage(tags);
+  if (t) {
+    const err = validateTags(tags);
+    if (err)
+      throw new Error(err);
+    q = `${trimTrailingPipe(q)} | ${t}`;
+  }
+  return q;
+}
+function resultsLimitPrefix(maxResults) {
+  if (maxResults === void 0)
+    return "";
+  if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 1e7)
+    throw new Error("The results limit must be a whole number from 1 to 10,000,000.");
+  return `set max_results_per_search=${maxResults}; `;
+}
+function chunkQuery(config, runId, cacheTag) {
+  return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag);
+}
+function chunkStages(config, runId, cacheTag) {
+  const base = withExtraFields(config.query, config.extraFields, config.tags);
+  switch (config.delivery) {
+    case "search":
+      return base;
+    case "direct":
+      if (!config.send)
+        throw new Error("Direct to Stream needs a send target.");
+      return `${trimTrailingPipe(base)}${markerStage(config.send, runId, "send")} | ${sendClause(config.send)}`;
+    case "lake": {
+      if (!config.lake || !cacheTag)
+        throw new Error("Lake cache runs need a dataset and a cache tag.");
+      let exportStage = trimLeadingPipe(config.lake.exportClause).replaceAll("{dataset}", config.lake.datasetId);
+      if (config.lake.tee && !/\btee\s*=/i.test(exportStage))
+        exportStage = `${trimTrailingPipe(exportStage)} tee=true`;
+      return `${trimTrailingPipe(base)} | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)} | ${exportStage}`;
+    }
+    case "export": {
+      if (!config.export)
+        throw new Error("Export runs need a dataset.");
+      if (config.export.tag && !cacheTag)
+        throw new Error("Tagged exports need an attempt tag.");
+      const tags = config.export.tag ? ` | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)}` : "";
+      return `${trimTrailingPipe(base)}${tags} | ${exportClause(config.export)}`;
+    }
+  }
+}
+function alertQuery(run, target) {
+  const leaves = run.chunks.filter((c) => c.status !== "split");
+  const done = leaves.filter((c) => c.status === "completed").length;
+  const failed = leaves.filter((c) => c.status === "failed").length;
+  const fields = [
+    `sourcetype=${kqlString("search_splitter:alert")}`,
+    `run_id=${kqlString(run.id)}`,
+    `run_name=${kqlString(run.config.name)}`,
+    `status=${kqlString(run.status)}`,
+    `delivery=${kqlString(run.config.delivery)}`,
+    `chunks=${leaves.length}`,
+    `chunks_completed=${done}`,
+    `chunks_failed=${failed}`,
+    `message=${kqlString(`Search Splitter run "${run.config.name}" finished ${run.status.replaceAll("_", " ")}: ${done} of ${leaves.length} chunks completed${failed ? `, ${failed} failed` : ""}.`)}`
+  ];
+  return `print ${fields.join(", ")} | ${sendClause({ group: target.group, url: target.url, tee: false })}`;
+}
+function writesAsItRuns(delivery) {
+  return delivery === "direct" || delivery === "export";
+}
+function exportCountQuery(datasetId, runId) {
+  return `cribl dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)} | summarize n=count() by sc_try`;
+}
+function cacheTagFilter(tags) {
+  if (!tags.length)
+    return " | where false";
+  return ` | where sc_try in (${tags.map(kqlString).join(", ")})`;
+}
+function verifyQuery(datasetId, tags) {
+  return `cribl dataset=${kqlString(datasetId)}${cacheTagFilter(tags)} | summarize n=count() by sc_try`;
+}
+function finalSendQuery(datasetId, tags, target, maxResults, runId) {
+  const marker = runId ? markerStage(target, runId, "send") : "";
+  return `${resultsLimitPrefix(maxResults)}cribl dataset=${kqlString(datasetId)}${cacheTagFilter(tags)} | project-away sc_run, sc_try${marker} | ${sendClause(target)}`;
+}
+function newCacheTag(runId, chunkId, attempt) {
+  return `${runId}-${chunkId}-${attempt}`;
+}
+var DS_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[A-Za-z0-9_*-]+)`;
+var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+dataset\s*=\s*${DS_VALUE})+\s*\)`, "i");
+
+// shared/schema.ts
+var REF = String.raw`(?:\[\s*"(?:[^"\\]|\\.)*"\s*\]|[A-Za-z_][A-Za-z0-9_.]*)`;
+var DS_EQ = String.raw`dataset\s*==\s*("(?:[^"\\]|\\.)*")`;
+var CASE_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*case\(\s*((?:${DS_EQ}\s*,\s*${REF}\s*,\s*)+)dynamic\(null\)\s*\)$`, "i");
+var IFF_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*iff\(\s*((?:${DS_EQ}\s*(?:or\s+)?)+)\s*,\s*(${REF})\s*,\s*dynamic\(null\)\s*\)$`, "i");
+var COPY_ITEM = new RegExp(String.raw`^(${REF})\s*=\s*(${REF})$`);
+
+// shared/flow.ts
+var PROGRESS_SAMPLE_MS = 6e4;
+var FLOW_MIN_WINDOW_MS = 5 * 6e4;
+var FLOW_MAX_WINDOW_MS = 30 * 6e4;
+var FLOW_GAIN = 0.1;
+var FLOW_HOLD_MS = 15 * 6e4;
+function recordProgress(c, value, out, now) {
+  const prev = c.progress;
+  if (!prev || value !== prev.value)
+    c.progress = { at: now, value, out, changedAt: now };
+  else
+    c.progress = { ...prev, at: now, out };
+}
+function progressDue(c, now) {
+  return !c.progress || now - c.progress.at >= PROGRESS_SAMPLE_MS;
+}
+function isStalled(c, stallMinutes, now) {
+  if (!stallMinutes || stallMinutes <= 0 || !c.progress)
+    return false;
+  return now - c.progress.changedAt >= stallMinutes * 6e4;
+}
+function movedEvents(run) {
+  return leafChunks(run.chunks).reduce((n, c) => n + (c.status === "completed" ? c.eventCount ?? c.sentCount ?? 0 : 0), 0);
+}
+function flowWindowMs(run) {
+  const done = leafChunks(run.chunks).filter((c) => c.status === "completed" && c.startedAt && c.completedAt);
+  if (!done.length)
+    return FLOW_MIN_WINDOW_MS;
+  const avg = done.reduce((n, c) => n + (c.completedAt - c.startedAt), 0) / done.length;
+  return Math.min(FLOW_MAX_WINDOW_MS, Math.max(FLOW_MIN_WINDOW_MS, avg * 1.5));
+}
+var flowStartLimit = (concurrency) => Math.max(1, Math.ceil(concurrency / 2));
+function tuneFlow(run, now, pending) {
+  const max = run.config.concurrency;
+  if (!run.config.tuneConcurrency || max < 2) {
+    delete run.flow;
+    return { limit: max };
+  }
+  const moved = movedEvents(run);
+  if (!run.flow) {
+    run.flow = { limit: flowStartLimit(max), since: now, movedAtStart: moved, rates: {} };
+    return { limit: run.flow.limit, message: `Throughput tuning: starting at ${run.flow.limit} of up to ${max} chunks at a time, adding one while events per minute keep rising.` };
+  }
+  const f = run.flow;
+  if (f.limit > max)
+    f.limit = max;
+  const restart = () => {
+    f.since = now;
+    f.movedAtStart = moved;
+  };
+  if (!pending) {
+    restart();
+    return { limit: f.limit };
+  }
+  const elapsed = now - f.since;
+  const finished = leafChunks(run.chunks).filter((c) => c.status === "completed" && (c.completedAt ?? 0) > f.since).length;
+  if (elapsed < flowWindowMs(run) || finished < 2 && elapsed < FLOW_MAX_WINDOW_MS)
+    return { limit: f.limit };
+  const L = f.limit;
+  const rate = (moved - f.movedAtStart) / (elapsed / 6e4);
+  f.rates[L] = rate;
+  restart();
+  const fmt = (n) => Math.round(n).toLocaleString();
+  if (f.holdUntil && now < f.holdUntil)
+    return { limit: L };
+  if (f.holdUntil) {
+    delete f.holdUntil;
+    if (L < max) {
+      delete f.rates[L + 1];
+      f.limit = L + 1;
+      return { limit: f.limit, message: `Throughput tuning: trying ${f.limit} chunks at a time again.` };
+    }
+    return { limit: L };
+  }
+  const prev = f.rates[L - 1];
+  if (prev !== void 0 && rate < prev * (1 + FLOW_GAIN)) {
+    f.limit = L - 1;
+    f.holdUntil = now + FLOW_HOLD_MS;
+    return {
+      limit: f.limit,
+      message: `Throughput tuning: ${L} chunks at a time delivered ${fmt(rate)} events a minute, no more than ${L - 1} (${fmt(prev)}), so Cribl Search looks saturated (often the coordinator that every export goes through). Running ${L - 1} at a time; trying more again in ${FLOW_HOLD_MS / 6e4} minutes.`
+    };
+  }
+  if (L < max) {
+    f.limit = L + 1;
+    return { limit: f.limit, message: `Throughput tuning: ${L} at a time delivered ${fmt(rate)} events a minute${prev !== void 0 ? ` (${fmt(prev)} with ${L - 1})` : ""}; trying ${L + 1}.` };
+  }
+  return { limit: L };
+}
+
+// shared/streamRouting.ts
+var CRIBL_HTTP_ID = "in_cribl_http";
+var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
+var ROUTE_PREFIX = "search_splitter_";
+var PASSTHRU = "passthru";
+var DEPLOY_WAIT_MS = 3 * 6e4;
+function checkCriblHttp(input) {
+  if (!input)
+    return { state: "missing", text: `This Worker Group has no Cribl HTTP Source named ${CRIBL_HTTP_ID}, so send has nowhere to deliver. Add one in Stream (Data > Sources > Cribl HTTP, port 10200).` };
+  const port = typeof input.port === "number" ? input.port : void 0;
+  const at = port ? ` (port ${port})` : "";
+  if (input.disabled === true)
+    return { state: "disabled", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} is turned off, so events sent to this group are refused.` };
+  if (input.sendToRoutes === false)
+    return { state: "notRoutes", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} uses QuickConnect, so its events skip Routes and the app's Route would never see them. Switch it to Send to Routes, or choose "I'll set up Stream myself".` };
+  return { state: "ok", port, text: `Cribl HTTP Source ${CRIBL_HTTP_ID} is on${at} and sends to Routes.` };
+}
+function routeFilter(marker) {
+  return `__inputId=='${CRIBL_HTTP_INPUT}' && ${MARKER_FIELD}=='${marker}'`;
+}
+var safe = (s) => s.replace(/[^A-Za-z0-9_]/g, "_");
+function routedTargets(config) {
+  const out = [];
+  if (config.delivery === "direct" && config.send?.routing)
+    out.push({ key: "send", send: config.send });
+  if (config.delivery === "lake") {
+    for (const d of config.lake?.destinations ?? [])
+      if (d.kind === "stream" && d.send?.routing)
+        out.push({ key: d.id, send: d.send });
+  }
+  return out;
+}
+function plannedSetups(runId, config) {
+  return routedTargets(config).filter((t) => t.send.routing?.mode === "route" && t.send.group !== CUSTOM_URL_GROUP).map(({ key, send }) => {
+    const r = send.routing;
+    const group = send.group || "default";
+    const shared = !!r.reuse;
+    const marker = targetMarker(send, runId, key);
+    const id = shared ? `${ROUTE_PREFIX}${marker}` : `${ROUTE_PREFIX}${safe(runId)}_${safe(key)}`;
+    const outputs = shared ? [...r.outputs].sort() : [...r.outputs];
+    return {
+      key,
+      group,
+      marker,
+      routeId: id,
+      routerId: outputs.length > 1 ? id : void 0,
+      outputs,
+      ...shared ? { shared: true } : {},
+      state: "pending",
+      cleanup: "pending"
+    };
+  });
+}
+function buildRoute(s, runName) {
+  if (s.shared) {
+    return {
+      id: s.routeId,
+      name: `Search Splitter: reusable route to ${s.outputs.join(", ")}`.slice(0, 120),
+      filter: routeFilter(s.marker),
+      pipeline: PASSTHRU,
+      output: s.routerId ?? s.outputs[0],
+      final: true,
+      disabled: false,
+      description: `Added by the Search Splitter app as a reusable Route: every run that routes to ${s.outputs.join(", ")} in this group sends its events (${MARKER_FIELD}=${s.marker}) here unchanged. Kept between runs; remove it in Stream when no longer needed.`
+    };
+  }
+  return {
+    id: s.routeId,
+    name: `Search Splitter: ${runName}`.slice(0, 120),
+    filter: routeFilter(s.marker),
+    pipeline: PASSTHRU,
+    output: s.routerId ?? s.outputs[0],
+    final: true,
+    disabled: false,
+    description: `Added by the Search Splitter app for one run. Sends its events (${MARKER_FIELD}=${s.marker}) unchanged to ${s.outputs.join(", ")}. Removed or disabled when the run ends.`
+  };
+}
+function buildRouter(s) {
+  return {
+    id: s.routerId,
+    type: "router",
+    description: `Added by the Search Splitter app for one run: copies its events to ${s.outputs.join(", ")}.`,
+    rules: s.outputs.map((o, i) => ({ filter: "true", output: o, final: i === s.outputs.length - 1, description: `Search Splitter \u2192 ${o}` }))
+  };
+}
+function withRoute(table, route) {
+  return { ...table, routes: [route, ...table.routes.filter((r) => r.id !== route.id)] };
+}
+function withoutRoute(table, routeId, mode) {
+  if (!routeId.startsWith(ROUTE_PREFIX))
+    throw new Error(`Refusing to change route ${routeId}: the app only changes its own routes.`);
+  return {
+    ...table,
+    routes: mode === "remove" ? table.routes.filter((r) => r.id !== routeId) : table.routes.map((r) => r.id === routeId ? { ...r, disabled: true } : r)
+  };
+}
+function routeInPlace(table, route) {
+  const r = table.routes.find((x) => x.id === route.id);
+  return !!r && r.disabled !== true && r.filter === route.filter && r.pipeline === route.pipeline && r.output === route.output && (r.final ?? true) === route.final;
+}
+function routerInPlace(outputs, router) {
+  const o = outputs.find((x) => x.id === router.id);
+  if (!o || o.type !== "router" || !Array.isArray(o.rules))
+    return false;
+  const want = router.rules;
+  const have = o.rules;
+  return have.length === want.length && want.every((w, i) => have[i].output === w.output && (have[i].final ?? true) === w.final && have[i].filter === w.filter);
+}
+function hasRoute(table, routeId, enabled = true) {
+  return table.routes.some((r) => r.id === routeId && (!enabled || r.disabled !== true));
+}
+function configFiles(group, opts) {
+  const dir = `groups/${group}/local/cribl`;
+  return [`${dir}/routes.yml`, ...opts.router ? [`${dir}/outputs.yml`] : [], ...opts.input ? [`${dir}/inputs.yml`] : []];
+}
+function statusPaths(st) {
+  const renamed = (st.renamed ?? []).flatMap((r) => typeof r === "string" ? [r] : [r.from, r.to].filter((x) => !!x));
+  return [...st.modified ?? [], ...st.created ?? [], ...st.deleted ?? [], ...st.not_added ?? [], ...st.staged ?? [], ...st.conflicted ?? [], ...renamed];
+}
+function pendingConflicts(st, files) {
+  if (!st)
+    return [];
+  const pending = new Set(statusPaths(st));
+  return files.filter((f) => pending.has(f));
+}
+function cleanupLabel(mode) {
+  return mode === "remove" ? "removed" : mode === "disable" ? "disabled" : "kept";
+}
+
+// shared/limits.ts
+function rowLimitApplies(config) {
+  if (config.delivery === "search" || config.delivery === "direct")
+    return true;
+  if (config.delivery === "export")
+    return config.export?.kind === "search" && !!config.export.tee;
+  return false;
+}
+function keptResultsCapCount(config) {
+  return config.delivery === "export" && config.export?.kind === "lake" && !!config.export.tee;
+}
+
+// shared/datasets.ts
+function lakeNameConflict(id, existing) {
+  const lower = id.toLowerCase();
+  for (const d of existing) {
+    if (d.id.toLowerCase() !== lower)
+      continue;
+    if (d.deletionStartedAt) {
+      return `Lake dataset ${d.id} is still being deleted, so a new dataset called ${id} could clash with it. Wait for the deletion to finish, or choose another name.`;
+    }
+    if (d.id !== id)
+      return `Lake dataset ${d.id} already exists and differs from ${id} only in letter case. Choose another name, or write into ${d.id}.`;
+  }
+  return void 0;
+}
+
+// shared/stagger.ts
+var MAX_STAGGER_MINUTES = 24 * 60;
+function jitterOffsetMs(seed, jitterMinutes) {
+  if (!jitterMinutes || jitterMinutes <= 0)
+    return 0;
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  const span = Math.min(jitterMinutes, MAX_STAGGER_MINUTES) * 6e4;
+  return Math.floor(h / 4294967296 * span / 1e3) * 1e3;
+}
+function waitingToStart(run, now) {
+  return !!run.startAt && run.startAt > now && !run.chunks.some((c) => c.attempts > 0 || (c.tries ?? 0) > 0);
+}
+
+// shared/countCheck.ts
+function sourceCountQuery(query) {
+  return `${trimTrailingPipe(query)} | summarize n=count()`;
+}
+var CHECK_TRIES = 3;
+function deliveredCount(run, c) {
+  const d = run.config.delivery;
+  if (d === "direct")
+    return { n: c.sentCount, exact: c.sentCount !== void 0, how: "sent to Stream" };
+  if (d === "lake")
+    return { n: c.eventCount, exact: c.eventCount !== void 0, how: "in the cache" };
+  if (d === "export") {
+    const tagged = !!run.config.export?.tag;
+    return { n: c.eventCount, exact: c.eventCount !== void 0 && !c.countIsMinimum, how: tagged ? "in the dataset" : "reported written" };
+  }
+  return { n: c.eventCount, exact: c.eventCount !== void 0 && !c.maybeTruncated, how: "kept in the job" };
+}
+function compareCounts(run, chunks) {
+  let checked = 0;
+  let matched = 0;
+  let missing = 0;
+  let extra = 0;
+  let unknown = 0;
+  const mismatched = [];
+  for (const c of chunks) {
+    if (c.status !== "completed")
+      continue;
+    const src = c.check?.source;
+    const got = deliveredCount(run, c);
+    if (src === void 0 || !got.exact || got.n === void 0) {
+      unknown++;
+      continue;
+    }
+    checked++;
+    if (got.n === src)
+      matched++;
+    else {
+      mismatched.push(c.id);
+      if (src > got.n)
+        missing += src - got.n;
+      else
+        extra += got.n - src;
+    }
+  }
+  return { checked, matched, mismatched, missing, extra, unknown };
+}
+function describeCheck(cc) {
+  const n = (x) => (x ?? 0).toLocaleString();
+  const bad = cc.mismatched?.length ?? 0;
+  const parts = [
+    bad === 0 ? `All ${n(cc.checked)} checked ${cc.checked === 1 ? "chunk matches" : "chunks match"} the source.` : `${bad.toLocaleString()} of ${n(cc.checked)} checked ${cc.checked === 1 ? "chunk" : "chunks"} ${bad === 1 ? "differs" : "differ"} from the source: ${n(cc.missing)} events missing, ${n(cc.extra)} extra.`
+  ];
+  if (cc.unknown)
+    parts.push(`${n(cc.unknown)} ${cc.unknown === 1 ? "chunk" : "chunks"} could not be compared exactly.`);
+  if (cc.missing)
+    parts.push("Missing events can also be late data that arrived after the chunk ran.");
+  if (cc.extra)
+    parts.push("Extra events usually mean a retried attempt was delivered twice.");
+  return parts.join(" ");
+}
+function chunksToCount(chunks) {
+  return chunks.filter((c) => c.status === "completed" && c.check?.source === void 0 && !(c.check?.error && (c.check.tries ?? 0) >= CHECK_TRIES));
+}
+
+// shared/deliver.ts
+var MAX_DESTINATIONS = 5;
+var BATCH_MAX_CHUNKS = 24;
+var BATCH_MAX_EVENTS = 5e6;
+var DEST_KIND_LABEL = {
+  stream: "Stream",
+  lake: "Lake dataset",
+  search: "Lakehouse dataset"
+};
+function describeDestination(d) {
+  if (d.kind === "stream") {
+    const s = d.send;
+    if (!s)
+      return "Stream (not set)";
+    if (s.group === CUSTOM_URL_GROUP)
+      return `Stream URL ${s.url ?? ""}`;
+    const r = s.routing;
+    return `Stream group ${s.group || "default"}${r?.mode === "route" && r.outputs.length ? `, routed to ${r.outputs.join(", ")}` : ""}`;
+  }
+  return `${DEST_KIND_LABEL[d.kind]} ${d.export?.datasetId ?? ""}`;
+}
+function newEngineDestinations(dests = []) {
+  return dests.filter((d) => d.kind === "search" && d.export?.create?.newEngine && d.export.create.engineId);
+}
+function destinationKey(d) {
+  if (d.kind === "stream")
+    return d.send ? `send:${d.send.url ? `url:${d.send.url}` : `group:${d.send.group}`}` : void 0;
+  return d.export ? `export:${d.export.kind}:${d.export.datasetId}` : void 0;
+}
+function validateDestinations(dests) {
+  const out = [];
+  if (!dests.length)
+    return ["Add at least one destination."];
+  if (dests.length > MAX_DESTINATIONS)
+    out.push(`A run can deliver to at most ${MAX_DESTINATIONS} destinations.`);
+  const keys = /* @__PURE__ */ new Set();
+  const ids = /* @__PURE__ */ new Set();
+  dests.forEach((d, i) => {
+    const label = `Destination ${i + 1}`;
+    if (!/^[a-z0-9]+$/.test(d.id) || ids.has(d.id))
+      out.push(`${label}: internal id ${d.id} is missing or repeated.`);
+    ids.add(d.id);
+    if (d.kind === "stream") {
+      if (!d.send)
+        out.push(`${label}: choose the Worker Group or URL.`);
+      else {
+        const e = validateSendTarget(d.send);
+        if (e)
+          out.push(`${label}: ${e}`);
+      }
+    } else if (d.kind === "lake" || d.kind === "search") {
+      const x = d.export;
+      if (!x || x.kind !== d.kind)
+        out.push(`${label}: choose the dataset.`);
+      else {
+        const e = validateExportTarget(x);
+        if (e)
+          out.push(`${label}: ${e}`);
+        if (x.datasetId.startsWith(CACHE_DATASET_PREFIX))
+          out.push(`${label}: that is a temporary cache dataset. Choose a dataset you keep.`);
+        if (x.create?.suffix)
+          out.push(`${label}: destinations do not add the date suffix.`);
+      }
+    } else
+      out.push(`${label}: unknown type.`);
+    const eng = d.export?.create?.newEngine ? d.export.create.engineId : void 0;
+    if (eng && dests.some((o, j) => j < i && o.export?.create?.newEngine && o.export.create.engineId === eng))
+      out.push(`${label}: engine ${eng} is already created by another destination. Pick it as an existing engine there, or use one new engine.`);
+    const k = destinationKey(d);
+    if (k && keys.has(k))
+      out.push(`${label}: ${describeDestination(d)} is listed twice.`);
+    if (k)
+      keys.add(k);
+  });
+  return out;
+}
+function planBatchGroups(leaves) {
+  const cached = leaves.filter((c) => c.cacheTag).sort((a, b) => a.earliest - b.earliest);
+  const groups = [];
+  let cur;
+  for (const c of cached) {
+    const n = c.eventCount ?? 0;
+    if (!cur || cur.tags.length >= BATCH_MAX_CHUNKS || cur.events > 0 && cur.events + n > BATCH_MAX_EVENTS) {
+      cur = { tags: [], earliest: c.earliest, latest: c.latest, events: 0 };
+      groups.push(cur);
+    }
+    cur.tags.push(c.cacheTag);
+    cur.earliest = Math.min(cur.earliest, c.earliest);
+    cur.latest = Math.max(cur.latest, c.latest);
+    cur.events += n;
+  }
+  return groups;
+}
+function planDeliveries(leaves, dests) {
+  const out = [];
+  planBatchGroups(leaves).forEach((g, i) => {
+    for (const d of dests)
+      out.push({ dest: d.id, n: i + 1, tags: g.tags, earliest: g.earliest, latest: g.latest, status: "pending", tries: 0 });
+  });
+  return out;
+}
+function deliveryTag(runId, b, attempt) {
+  return `${runId}-${b.dest}-b${b.n}-${attempt}`;
+}
+function deliveryQuery(cacheDataset, runId, b, d, maxResults, tryTag) {
+  const read = `${resultsLimitPrefix(maxResults)}cribl dataset=${kqlString(cacheDataset)}${cacheTagFilter(b.tags)} | project-away sc_run, sc_try`;
+  if (d.kind === "stream") {
+    if (!d.send)
+      throw new Error("Stream destination without a target.");
+    const send = { ...d.send, tee: false };
+    return `${read}${markerStage(send, runId, d.id)} | ${sendClause(send)}`;
+  }
+  if (!d.export)
+    throw new Error("Dataset destination without a dataset.");
+  const tag = d.export.tag ? ` | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(tryTag ?? deliveryTag(runId, b, b.tries))}` : "";
+  return `${read}${tag} | ${exportClause({ ...d.export, tee: false })}`;
+}
+function deliveryProgress(dests, batches = []) {
+  return dests.map((dest) => {
+    const mine = batches.filter((b) => b.dest === dest.id);
+    return {
+      dest,
+      total: mine.length,
+      completed: mine.filter((b) => b.status === "completed").length,
+      failed: mine.filter((b) => b.status === "failed").length,
+      running: mine.filter((b) => b.status === "running").length,
+      events: mine.reduce((n, b) => n + (b.events ?? 0), 0),
+      dropped: mine.reduce((n, b) => n + (b.dropped ?? 0), 0),
+      partial: mine.reduce((n, b) => n + (b.oldTags?.length ?? 0), 0),
+      partialTags: mine.flatMap((b) => b.oldTags ?? []),
+      errors: [...new Set(mine.map((b) => b.error).filter((e) => !!e))]
+    };
+  });
+}
+
+// shared/notify.ts
+var ALERTS_LAKE = "default";
+var ALERTS_DATASET = "search_splitter_alerts";
+var ALERTS_RETENTION_DAYS = 30;
+var ALERT_CRON = "*/5 * * * *";
+var ALERT_EARLIEST = "-10m";
+var ALERT_LATEST = "-5m";
+var ALERT_DELAY_TEXT = "within about 10 minutes";
+var NOTIFY_TYPES = {
+  webhook: "Webhook",
+  slack: "Slack",
+  pager_duty: "PagerDuty",
+  sns: "Amazon SNS",
+  smtp: "Email"
+};
+function fnv(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(36);
+}
+function notifyKey(t) {
+  const base = t.id.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "target";
+  const to = normalizeRecipients(t.to);
+  return to ? `${base}_${fnv(to)}` : base;
+}
+function normalizeRecipients(to) {
+  return (to ?? "").split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean).join(",");
+}
+function alertSavedSearchId(t) {
+  return `search_splitter_alert_${notifyKey(t)}`;
+}
+function alertNotificationId(t) {
+  return `${alertSavedSearchId(t)}_notify`;
+}
+function validateNotify(targets) {
+  const out = [];
+  for (const t of targets ?? []) {
+    if (!t.id)
+      out.push("An alert target has no id.");
+    if (t.type === "smtp") {
+      const to = normalizeRecipients(t.to);
+      if (!to)
+        out.push(`Email target "${t.id}" needs at least one recipient.`);
+      else if (to.split(",").some((a) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(a)))
+        out.push(`Email target "${t.id}" has an address that doesn't look right.`);
+    }
+  }
+  return out;
+}
+function notifyEventQuery(run, targets, nowSec) {
+  const leaves = run.chunks.filter((c) => c.status !== "split");
+  const done = leaves.filter((c) => c.status === "completed").length;
+  const failed = leaves.filter((c) => c.status === "failed").length;
+  const fields = [
+    `_time=${Math.floor(nowSec)}`,
+    `sourcetype=${kqlString("search_splitter:alert")}`,
+    `run_id=${kqlString(run.id)}`,
+    `run_name=${kqlString(run.config.name)}`,
+    `status=${kqlString(run.status)}`,
+    `delivery=${kqlString(run.config.delivery)}`,
+    `chunks=${leaves.length}`,
+    `chunks_completed=${done}`,
+    `chunks_failed=${failed}`,
+    `notify=${kqlString(`|${targets.map(notifyKey).join("|")}|`)}`,
+    `message=${kqlString(alertMessage(run, done, leaves.length, failed))}`
+  ];
+  return `print ${fields.join(", ")} | export to lake ${ALERTS_DATASET}`;
+}
+function alertMessage(run, done, total, failed) {
+  return `Search Splitter run "${run.config.name}" finished ${run.status.replaceAll("_", " ")}: ${done} of ${total} chunks completed${failed ? `, ${failed} failed` : ""}.`;
+}
+function alertSavedSearchName(t) {
+  const id = t.id.replace(/[^a-zA-Z0-9 _-]+/g, "_");
+  const key = notifyKey(t);
+  const name = `Search Splitter alerts ${id}${normalizeRecipients(t.to) ? ` ${key.slice(key.lastIndexOf("_") + 1)}` : ""}`;
+  return name.slice(0, 256);
+}
+function alertSavedSearch(t) {
+  return {
+    id: alertSavedSearchId(t),
+    name: alertSavedSearchName(t),
+    description: "Created by the Search Splitter app. Notifies this target when a Search Splitter run alert is written. Safe to edit the message; keep the query.",
+    query: `dataset=${kqlString(ALERTS_DATASET)} | where notify contains ${kqlString(`|${notifyKey(t)}|`)} | project _time, run_name, status, message, chunks, chunks_completed, chunks_failed, run_id`,
+    earliest: ALERT_EARLIEST,
+    latest: ALERT_LATEST,
+    schedule: { enabled: true, cronSchedule: ALERT_CRON, tz: "UTC", keepLastN: 10, notifications: { disabled: false } }
+  };
+}
+function alertNotification(t) {
+  const savedQueryId = alertSavedSearchId(t);
+  const message = "Search Splitter run alert.\n{{resultSet}}\nResults: {{searchResultsUrl}}";
+  const to = normalizeRecipients(t.to);
+  return {
+    id: alertNotificationId(t),
+    condition: "search",
+    disabled: false,
+    conf: { savedQueryId, triggerType: "resultsCount", triggerComparator: ">", triggerCount: 0, message },
+    targets: [t.id],
+    targetConfigs: [
+      t.type === "smtp" ? { id: t.id, conf: { emailRecipient: { to }, subject: "Search Splitter run alert", body: message } } : { id: t.id }
+    ]
+  };
+}
+function describeTarget(t) {
+  const kind = NOTIFY_TYPES[t.type ?? ""] ?? "Target";
+  return `${kind} ${t.id}${t.type === "smtp" && t.to ? ` (to ${normalizeRecipients(t.to)})` : ""}`;
+}
+
+// shared/runs.ts
+function validateConfig(config, settings) {
+  const errors = [];
+  if (!config.name.trim())
+    errors.push("Give the run a name.");
+  for (const i of checkQuery(config.query, config.delivery))
+    if (i.level === "error")
+      errors.push(i.message);
+  if (!(config.latest > config.earliest))
+    errors.push("The end time must be after the start time.");
+  if (!(config.chunkSeconds > 0))
+    errors.push("The chunk size must be greater than zero.");
+  const n = countChunks(config.earliest, config.latest, config.chunkSeconds);
+  if (n > settings.maxChunks) {
+    errors.push(`This would create ${n.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
+  }
+  if (!(config.concurrency >= 1 && config.concurrency <= settings.maxConcurrency)) {
+    errors.push(`Run between 1 and ${settings.maxConcurrency} chunks at a time.`);
+  }
+  for (const f of config.extraFields) {
+    const e = validateExtraField(f);
+    if (e)
+      errors.push(e);
+  }
+  if (config.tags?.templates.length) {
+    const e = validateTags(config.tags);
+    if (e)
+      errors.push(e);
+    if (config.extraFields.some((f) => f.name === config.tags.field))
+      errors.push(`"${config.tags.field}" is both an extra field and the tags field. Use one or the other.`);
+  }
+  if (config.alert?.send) {
+    const e = validateSendTarget({ ...config.alert.send, tee: false });
+    if (e)
+      errors.push(`Alert: ${e}`);
+  }
+  for (const e of validateNotify(config.alert?.notify))
+    errors.push(`Alert: ${e}`);
+  if (config.maxResults !== void 0 && !(Number.isInteger(config.maxResults) && config.maxResults >= 1 && config.maxResults <= 1e7)) {
+    errors.push("The results limit must be a whole number from 1 to 10,000,000.");
+  }
+  if (config.delivery === "export") {
+    if (!config.export)
+      errors.push("Choose the dataset to export to.");
+    else {
+      const e = validateExportTarget(config.export);
+      if (e)
+        errors.push(e);
+      if (config.export.datasetId.startsWith(CACHE_DATASET_PREFIX))
+        errors.push("That is a temporary cache dataset. Choose a dataset you keep.");
+    }
+  }
+  if (config.delivery === "lake" && config.lake?.destinations) {
+    errors.push(...validateDestinations(config.lake.destinations));
+  } else if (config.delivery === "direct" || config.delivery === "lake") {
+    if (!config.send)
+      errors.push("Choose where to send the events.");
+    else {
+      const e = validateSendTarget(config.send);
+      if (e)
+        errors.push(e);
+    }
+  }
+  if (config.delivery === "lake") {
+    if (!config.lake)
+      errors.push("Lake cache settings are missing.");
+    else if (!config.lake.exportClause.includes("{dataset}"))
+      errors.push("The export operator in Settings must contain {dataset}.");
+  }
+  return errors;
+}
+function datasetSuffix(atMs) {
+  return `_${new Date(atMs).toISOString().slice(0, 13).replace(/[-T]/g, "")}`;
+}
+function withDatasetSuffix(config, atMs) {
+  const ex = config.export;
+  if (!ex?.create?.suffix)
+    return config;
+  const base = ex.create.baseId ?? ex.datasetId;
+  return { ...config, export: { ...ex, datasetId: `${base}${datasetSuffix(atMs)}`, create: { ...ex.create, baseId: base } } };
+}
+function createRun(config, engine, id, now, createdBy) {
+  config = withDatasetSuffix(config, now);
+  if (config.tags)
+    config = { ...config, tags: resolveTags(config.tags, now, id) };
+  return {
+    id,
+    v: 2,
+    config,
+    engine,
+    status: "running",
+    chunks: planChunks(config.earliest, config.latest, config.chunkSeconds),
+    cache: config.delivery === "lake" ? { create: "pending", verify: "pending", send: "pending", cleanup: "pending" } : config.delivery === "export" ? {
+      create: config.export?.create ? "pending" : "skipped",
+      verify: config.export?.tag ? "pending" : "skipped",
+      send: "skipped",
+      cleanup: "skipped"
+    } : void 0,
+    ...(() => {
+      const streamSetup = plannedSetups(id, config);
+      return streamSetup.length ? { streamSetup } : {};
+    })(),
+    createdAt: now,
+    createdBy,
+    updatedAt: now,
+    log: [{ at: now, level: "info", message: `Run created${createdBy ? ` by ${createdBy}` : ""}; engine: ${engine === "backend" ? "Cribl (server-side)" : "this browser"}.` }]
+  };
+}
+
+// shared/schedules.ts
+var UNIT_SECONDS = { hours: 3600, days: 86400, weeks: 604800 };
+function periodSeconds(s) {
+  return s.every ? s.every.amount * UNIT_SECONDS[s.every.unit] : 0;
+}
+function scheduledRunId(scheduleId, at) {
+  return `s${scheduleId}${at.toString(36)}`;
+}
+function windowFor(s, at) {
+  if (s.mode === "once")
+    return { earliest: s.config.earliest, latest: s.config.latest };
+  const latest = at - (s.lagSeconds ?? 0);
+  return { earliest: latest - periodSeconds(s), latest };
+}
+function runFor(s, at) {
+  const config = { ...s.config, ...windowFor(s, at), name: `${s.name} \xB7 ${new Date(at * 1e3).toISOString().slice(0, 16).replace("T", " ")} UTC` };
+  const now = Date.now();
+  const run = createRun(config, "backend", scheduledRunId(s.id, at), now, `schedule "${s.name}"`);
+  const offset = jitterOffsetMs(`${s.id}@${at}`, s.jitterMinutes);
+  if (offset > 0)
+    run.startAt = now + offset;
+  return run;
+}
+function validateSchedule(s, settings, now = Date.now() / 1e3) {
+  const errors = [];
+  if (!s.name.trim())
+    errors.push("Give the schedule a name.");
+  if (!(s.startAt > 0))
+    errors.push("Choose when it starts.");
+  if (s.mode === "once" && s.startAt < now - 60)
+    errors.push("The start time is in the past.");
+  if (s.mode === "repeat") {
+    if (!s.every || !(s.every.amount >= 1) || !Number.isInteger(s.every.amount))
+      errors.push("Repeat every whole number of hours, days or weeks.");
+    if ((s.lagSeconds ?? 0) < 0)
+      errors.push("The delay for late data cannot be negative.");
+  }
+  if (s.jitterMinutes !== void 0 && (!(s.jitterMinutes >= 0) || s.jitterMinutes > MAX_STAGGER_MINUTES))
+    errors.push(`Spread starts by 0 to ${MAX_STAGGER_MINUTES} minutes.`);
+  if (s.mode === "repeat" && s.every && s.jitterMinutes && s.jitterMinutes * 60 >= periodSeconds(s))
+    errors.push("The start spread must be shorter than the repeat interval.");
+  const first = { ...s.config, ...windowFor(s, s.startAt), name: s.name || "x" };
+  for (const e of validateConfig(first, settings)) {
+    if (s.mode === "repeat" && /end time|chunks\. The limit/.test(e))
+      continue;
+    errors.push(e);
+  }
+  if (s.mode === "repeat" && s.every) {
+    const n = countChunks(0, periodSeconds(s), s.config.chunkSeconds);
+    if (n > settings.maxChunks)
+      errors.push(`Each run would have ${n.toLocaleString()} chunks; the limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or repeat more often.`);
+  }
+  return errors;
+}
+function nextAfter(s, at) {
+  return s.mode === "repeat" && s.every ? at + periodSeconds(s) : void 0;
+}
+function nextKey(id, at) {
+  return `schedules/next/${id}/${at}`;
+}
+function parseNextKey(key) {
+  const m = /^schedules\/next\/([^/]+)\/(\d+)$/.exec(key);
+  return m ? { id: m[1], at: Number(m[2]) } : void 0;
+}
+
+// shared/store.ts
+var KvStore = class {
+  constructor(fetchFn, base, budget) {
+    this.fetchFn = fetchFn;
+    this.base = base.replace(/\/$/, "");
+    this.budget = budget;
+  }
+  url(key) {
+    return `${this.base}/kvstore/${key.split("/").map(encodeURIComponent).join("/")}`;
+  }
+  async get(key) {
+    this.budget?.take();
+    const res = await this.fetchFn(this.url(key));
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      throw new ApiError(res.status, `Could not read "${key}" from the app store (HTTP ${res.status}).`);
+    const text = await res.text();
+    if (!text)
+      return void 0;
+    let value = JSON.parse(text);
+    if (typeof value === "string") {
+      try {
+        value = JSON.parse(value);
+      } catch {
+      }
+    }
+    return value;
+  }
+  async put(key, value) {
+    this.budget?.take();
+    const res = await this.fetchFn(this.url(key), {
+      method: "PUT",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify(value)
+    });
+    if (!res.ok)
+      throw new ApiError(res.status, `Could not save "${key}" to the app store (HTTP ${res.status}).`);
+  }
+  async delete(key) {
+    this.budget?.take();
+    const res = await this.fetchFn(this.url(key), { method: "DELETE" });
+    if (!res.ok && res.status !== 404)
+      throw new ApiError(res.status, `Could not delete "${key}" (HTTP ${res.status}).`);
+  }
+  async keys(prefix) {
+    this.budget?.take();
+    const res = await this.fetchFn(`${this.base}/kvstore/keys`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prefix })
+    });
+    if (!res.ok)
+      throw new ApiError(res.status, `Could not list app store keys (HTTP ${res.status}).`);
+    return normalizeKeyList(await res.json()).filter((k) => k.startsWith(prefix));
+  }
+};
+function normalizeKeyList(body) {
+  const list = Array.isArray(body) ? body : body?.items ?? body?.keys ?? [];
+  return list.map((k) => typeof k === "string" ? k : k?.key ?? k?.id).filter((k) => typeof k === "string");
+}
+var TARGET_SEP = "\n";
+function deliveryTarget(c) {
+  if (c.delivery === "lake" && c.lake?.destinations?.length) {
+    const keys = c.lake.destinations.map(destinationKey).filter((k) => !!k);
+    return keys.length ? keys.join(TARGET_SEP) : void 0;
+  }
+  if ((c.delivery === "direct" || c.delivery === "lake") && c.send)
+    return `send:${c.send.url ? `url:${c.send.url}` : `group:${c.send.group}`}`;
+  if (c.delivery === "export" && c.export)
+    return `export:${c.export.kind}:${c.export.create?.baseId ?? c.export.datasetId}`;
+  return void 0;
+}
+function summarize(run) {
+  let done = 0;
+  let failed = 0;
+  let events = 0;
+  let hasEvents = false;
+  const leaves = leafChunks(run.chunks);
+  for (const c of leaves) {
+    if (c.status === "completed")
+      done++;
+    if (c.status === "failed")
+      failed++;
+    const n = c.sentCount ?? c.eventCount;
+    if (n !== void 0) {
+      events += n;
+      hasEvents = true;
+    }
+  }
+  return {
+    id: run.id,
+    name: run.config.name,
+    status: run.status,
+    engine: run.engine,
+    delivery: run.config.delivery,
+    earliest: run.config.earliest,
+    latest: run.config.latest,
+    timeZone: run.config.timeZone,
+    chunkLabel: run.config.chunkLabel,
+    total: leaves.length,
+    done,
+    failed,
+    events: run.cache?.sendEvents ?? run.cache?.verifyCount ?? (hasEvents ? events : void 0),
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    datasetId: run.config.lake?.datasetId ?? run.config.export?.datasetId,
+    target: deliveryTarget(run.config),
+    query: run.config.query.slice(0, 2e3),
+    finishedAt: run.finishedAt,
+    alertOn: run.config.alert?.on,
+    after: run.after,
+    part: run.part,
+    concurrency: run.throttle?.limit ?? run.config.concurrency,
+    startAt: run.startAt
+  };
+}
+function needsEngine(run) {
+  if (run.status === "running")
+    return true;
+  if (run.pendingCancels?.length)
+    return true;
+  if (run.status === "paused")
+    return run.chunks.some((c) => c.status === "running" || c.status === "launching");
+  if (run.streamSetup?.some((s) => s.cleanup === "pending" || s.cleanup === "running") && FINISHED.has(run.status))
+    return true;
+  return run.status === "waiting_to_send" && !!run.cache?.sendRequested;
+}
+var FINISHED = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+var RunStore = class {
+  constructor(kv) {
+    this.kv = kv;
+  }
+  async settings() {
+    return { ...DEFAULT_SETTINGS, ...await this.kv.get("settings") ?? {} };
+  }
+  saveSettings(s) {
+    return this.kv.put("settings", s);
+  }
+  /** One user's own preferences (for example, whether the tour has been dismissed). */
+  async userPrefs(user) {
+    return await this.kv.get(`prefs/${user}`) ?? {};
+  }
+  saveUserPrefs(user, prefs) {
+    return this.kv.put(`prefs/${user}`, prefs);
+  }
+  getRun(id) {
+    return this.kv.get(`runs/doc/${id}`);
+  }
+  /**
+   * Writes the run, its summary, and its active marker. The marker is only rewritten when it
+   * changes (`wasActive`), which keeps a backend tick's API calls down.
+   * Pass `engineChanged` when a run moves between engines, to clear the old engine's marker.
+   */
+  async saveRun(run, opts = {}) {
+    const active = needsEngine(run);
+    const markerChange = opts.wasActive === void 0 || opts.wasActive !== active || !!opts.engineChanged;
+    if (markerChange && active)
+      await this.kv.put(`active/${run.engine}/${run.id}`, run.updatedAt);
+    await this.kv.put(`runs/doc/${run.id}`, run);
+    await this.kv.put(`runs/sum/${run.id}`, summarize(run));
+    if (markerChange && !active)
+      await this.kv.delete(`active/${run.engine}/${run.id}`);
+    if (opts.engineChanged) {
+      const other = run.engine === "backend" ? "browser" : "backend";
+      await this.kv.delete(`active/${other}/${run.id}`);
+    }
+  }
+  async activeRunIds(engine) {
+    const prefix = `active/${engine}/`;
+    return (await this.kv.keys(prefix)).map((k) => k.slice(prefix.length)).filter(Boolean);
+  }
+  async summaries() {
+    const keys = await this.kv.keys("runs/sum/");
+    const out = [];
+    const queue = [...keys];
+    await Promise.all(
+      Array.from({ length: Math.min(8, queue.length) }, async () => {
+        for (let k = queue.shift(); k; k = queue.shift()) {
+          const s = await this.kv.get(k).catch(() => void 0);
+          if (s)
+            out.push(s);
+        }
+      })
+    );
+    return out.sort((a, b) => b.createdAt - a.createdAt);
+  }
+  async deleteRun(id) {
+    for (const c of await this.kv.keys(`cmd/${id}/`))
+      await this.kv.delete(c);
+    await this.kv.delete(`active/backend/${id}`);
+    await this.kv.delete(`active/browser/${id}`);
+    await this.kv.delete(`runs/sum/${id}`);
+    await this.kv.delete(`runs/doc/${id}`);
+    await this.kv.delete(`diag/${id}`);
+  }
+  /** The latest Diagnose slowness result for a run (shared/flow.ts). */
+  async diagnosis(runId) {
+    return this.kv.get(`diag/${runId}`);
+  }
+  saveDiagnosis(d) {
+    return this.kv.put(`diag/${d.runId}`, d);
+  }
+  /** Remembers a search the user started in the app, so it can be found again after leaving. */
+  async trackJob(job) {
+    await this.kv.put(`jobs/${job.id}`, job);
+  }
+  async trackedJobs() {
+    const keys = await this.kv.keys("jobs/");
+    const jobs = await Promise.all(keys.map((k) => this.kv.get(k).catch(() => void 0)));
+    return jobs.filter((j) => !!j?.id).sort((a, b) => b.at - a.at);
+  }
+  async untrackJob(id) {
+    await this.kv.delete(`jobs/${id}`);
+  }
+  async queueCommand(cmd) {
+    await this.kv.put(`cmd/${cmd.runId}/${cmd.id}`, cmd);
+  }
+  /**
+   * Reads queued commands, oldest first, without removing them. Remove them with `ackCommands`
+   * once the run they changed is saved; `appliedCommands` stops one being applied twice.
+   * A command that could not be read stays queued for the next pass.
+   */
+  async peekCommands(runId) {
+    const keys = await this.kv.keys(`cmd/${runId}/`);
+    const read = [];
+    for (const k of keys) {
+      try {
+        const c = await this.kv.get(k);
+        if (c)
+          read.push({ c, k });
+        else
+          read.push({ c: void 0, k });
+      } catch {
+      }
+    }
+    const ok = read.filter((r) => r.c);
+    return { commands: ok.map((r) => r.c).sort((a, b) => a.at - b.at), keys: read.map((r) => r.k) };
+  }
+  async ackCommands(keys) {
+    for (const k of keys)
+      await this.kv.delete(k).catch(() => void 0);
+  }
+  /** Reads and removes queued commands, oldest first. */
+  async takeCommands(runId) {
+    const { commands, keys } = await this.peekCommands(runId);
+    await this.ackCommands(keys);
+    return commands;
+  }
+  // ---- Audit log (shared/audit.ts) ----
+  saveAudit(e) {
+    return this.kv.put(`audit/${e.id}`, e);
+  }
+  async audit() {
+    const keys = await this.kv.keys("audit/");
+    const all = await Promise.all(keys.map((k) => this.kv.get(k).catch(() => void 0)));
+    return all.filter((e) => !!e?.id).sort((a, b) => b.at - a.at);
+  }
+  // ---- Schedules (see shared/schedules.ts) ----
+  getSchedule(id) {
+    return this.kv.get(`schedules/doc/${id}`);
+  }
+  async schedules() {
+    const keys = await this.kv.keys("schedules/doc/");
+    const all = await Promise.all(keys.map((k) => this.kv.get(k).catch(() => void 0)));
+    return all.filter((s) => !!s?.id).sort((a, b) => b.createdAt - a.createdAt);
+  }
+  /** Saves a schedule and moves its "next" marker, which is what the engine tick lists. */
+  async saveSchedule(s, previous) {
+    const was = previous?.enabled && previous.nextAt !== void 0 ? nextKey(s.id, previous.nextAt) : void 0;
+    const now = s.enabled && s.nextAt !== void 0 ? nextKey(s.id, s.nextAt) : void 0;
+    if (now && now !== was)
+      await this.kv.put(now, s.nextAt);
+    await this.kv.put(`schedules/doc/${s.id}`, s);
+    if (was && was !== now)
+      await this.kv.delete(was);
+  }
+  /** Makes sure an enabled schedule has the marker for its next start (repairs a lost marker). */
+  async ensureScheduleMarker(s) {
+    if (s.enabled && s.nextAt !== void 0)
+      await this.kv.put(nextKey(s.id, s.nextAt), s.nextAt);
+  }
+  async deleteSchedule(id) {
+    for (const k of await this.kv.keys(`schedules/next/${id}/`))
+      await this.kv.delete(k);
+    await this.kv.delete(`schedules/doc/${id}`);
+  }
+  /** Schedules whose next start is at or before `now` (epoch seconds), oldest first. One KV call. */
+  async dueSchedules(now) {
+    return (await this.kv.keys("schedules/next/")).map((key) => ({ key, ...parseNextKey(key) })).filter((d) => d.id !== void 0 && d.at !== void 0 && d.at <= now).sort((a, b) => a.at - b.at);
+  }
+  /**
+   * Best-effort lease. The KV store has no compare-and-set, so this writes, then reads back to
+   * confirm. Two engines racing in the same ~100 ms can both win; the engine step is written to
+   * tolerate that (idempotent state transitions, launch intents) rather than relying on the lease.
+   */
+  async acquireLease(name, holder, ttlMs, now = Date.now()) {
+    const key = `lease/${name}`;
+    const cur = await this.kv.get(key).catch(() => void 0);
+    if (cur && cur.until > now && cur.holder !== holder)
+      return false;
+    await this.kv.put(key, { holder, until: now + ttlMs });
+    const check = await this.kv.get(key).catch(() => void 0);
+    return check?.holder === holder;
+  }
+  async releaseLease(name, holder) {
+    const key = `lease/${name}`;
+    const cur = await this.kv.get(key).catch(() => void 0);
+    if (cur?.holder === holder)
+      await this.kv.delete(key);
+  }
+};
+
+// shared/engine.ts
+var LAUNCH_GRACE_MS = 2 * 6e4;
+var VERIFY_INTERVAL_MS = 3e4;
+var VERIFY_DEADLINE_MS = 15 * 6e4;
+var MAX_LOG = 300;
+var MAX_POLL_ERRORS = 5;
+var MAX_TEXT = 600;
+var clip = (t) => t.length > MAX_TEXT ? `${t.slice(0, MAX_TEXT - 1)}\u2026` : t;
+function log(run, at, level, message, chunkId) {
+  run.log.push({ at, level, message: clip(message), ...chunkId ? { chunkId } : {} });
+  if (run.log.length > MAX_LOG)
+    run.log.splice(0, run.log.length - MAX_LOG);
+}
+var clone = (v) => JSON.parse(JSON.stringify(v));
+function isChunkTerminal(c) {
+  return c.status === "completed" || c.status === "failed" || c.status === "canceled" || c.status === "split";
+}
+function backoffMs(attempt, base = 5e3, cap = 12e4) {
+  return Math.min(cap, base * 2 ** Math.max(0, attempt - 1));
+}
+function errMessage(e) {
+  return e instanceof Error ? e.message : String(e);
+}
+function resetChunk(c) {
+  c.tries = Math.max(c.tries ?? 0, c.attempts);
+  c.status = "pending";
+  c.attempts = 0;
+  for (const k of [
+    "notBefore",
+    "jobId",
+    "jobStatus",
+    "cacheTag",
+    "eventCount",
+    "sentCount",
+    "droppedCount",
+    "maybeTruncated",
+    "countIsMinimum",
+    "error",
+    "startedAt",
+    "completedAt",
+    "launchedAt",
+    "pollErrors",
+    "throttles",
+    "check",
+    "writtenCount",
+    "progress"
+  ]) {
+    delete c[k];
+  }
+}
+function failAttempt(run, c, now, reason, retryable = true) {
+  const maxAttempts = run.config.retries + 1;
+  if (c.jobId)
+    c.lastJobId = c.jobId;
+  delete c.jobId;
+  delete c.pollErrors;
+  if (retryable && c.attempts < maxAttempts) {
+    c.status = "pending";
+    c.notBefore = now + backoffMs(c.attempts, 2e3, 6e4);
+    c.error = clip(`Attempt ${c.attempts} failed: ${reason} Retrying.`);
+    log(run, now, "warn", `Attempt ${c.attempts} failed: ${reason} Retrying.`, c.id);
+  } else {
+    c.status = "failed";
+    c.error = clip(reason);
+    c.completedAt = now;
+    log(run, now, "error", `Failed: ${reason}`, c.id);
+  }
+}
+function permissionHint(message) {
+  const grant = runtimeGrant(message);
+  if (grant) {
+    return `${message} This needs the Search permission ${grant}: an admin can grant it to the app (GET on /m/default_search/search/srr/${grant}, included in the app's policies) or to your role.`;
+  }
+  if (/not allowed to (export|send)|permission denied|unauthori[sz]ed/i.test(message)) {
+    return `${message} Exporting to Lake or sending to Stream needs that permission and access to the dataset.`;
+  }
+  if (/forbidden|HTTP 403/i.test(message)) {
+    return `${message} The call was not allowed. Check that the app is shared with you, that its policies were approved, and your own role.`;
+  }
+  return void 0;
+}
+function runtimeGrant(message) {
+  if (/not allowed to export data to lake dataset/i.test(message))
+    return "exportToLake";
+  if (/not allowed to export data to lakehouse engine dataset/i.test(message))
+    return "exportToSearchEngine";
+  if (/not allowed to send .*(worker ?group|group)/i.test(message))
+    return "sendToCustomWorkerGroup";
+  if (/not allowed to send .*url/i.test(message))
+    return "sendToUrl";
+  return void 0;
+}
+function permissionFailure(run, c, now, hint) {
+  failAttempt(run, c, now, hint, false);
+}
+async function applyCommand(input, cmd, deps) {
+  const now = deps.now();
+  if (input.appliedCommands?.includes(cmd.id))
+    return input;
+  const run = clone(input);
+  run.appliedCommands = [...run.appliedCommands ?? [], cmd.id].slice(-50);
+  if (cmd.type === "stop" && cmd.at < (run.activatedAt ?? run.createdAt)) {
+    log(run, now, "info", `Ignored a stop requested at ${new Date(cmd.at).toISOString()}, before the run was last started.`);
+    run.updatedAt = now;
+    return run;
+  }
+  const wasActive = needsEngine(run);
+  switch (cmd.type) {
+    case "stop": {
+      const cancel = async (id) => {
+        if (deps.canSpend && !deps.canSpend(1))
+          rememberCancel(run, id);
+        else if (!await deps.api.cancelJob(id))
+          rememberCancel(run, id);
+      };
+      for (const c of run.chunks) {
+        if (c.jobId && (c.status === "running" || c.status === "launching"))
+          await cancel(c.jobId);
+        if (!isChunkTerminal(c)) {
+          c.status = "canceled";
+          c.completedAt = now;
+          delete c.notBefore;
+        }
+      }
+      if (run.cache) {
+        if (run.cache.verifyJobId)
+          await cancel(run.cache.verifyJobId);
+        if (run.cache.send === "running" && run.cache.sendJobId)
+          await cancel(run.cache.sendJobId);
+        for (const b of run.cache.deliveries ?? []) {
+          if (b.status !== "running")
+            continue;
+          if (b.jobId)
+            await cancel(b.jobId);
+          failBatch(b, now, "Canceled while delivering. Some events may already have been delivered.");
+        }
+        if (run.cache.verify === "running")
+          run.cache.verify = "pending";
+        if (run.cache.send === "running") {
+          run.cache.send = "failed";
+          run.cache.error = "Canceled while sending. Some events may already have been delivered.";
+        }
+        delete run.cache.verifyJobId;
+        run.cache.sendRequested = false;
+      }
+      run.status = "canceled";
+      run.finishedAt = now;
+      log(run, now, "info", `Stopped by ${cmd.by ?? "user"}.${run.pendingCancels?.length ? ` ${run.pendingCancels.length} ${run.pendingCancels.length === 1 ? "search" : "searches"} could not be canceled yet; the engine keeps trying.` : ""}`);
+      break;
+    }
+    case "pause": {
+      if (run.status !== "running")
+        break;
+      run.status = "paused";
+      run.pausedAt = now;
+      const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
+      log(run, now, "info", `Paused by ${cmd.by ?? "user"}. No new chunks start${inFlight ? `; ${inFlight} running ${inFlight === 1 ? "chunk finishes" : "chunks finish"} first` : ""}.`);
+      break;
+    }
+    case "resume": {
+      if (run.status !== "paused")
+        break;
+      run.status = "running";
+      delete run.pausedAt;
+      const left = leafChunks(run.chunks).filter((c) => c.status === "pending").length;
+      log(run, now, "info", `Resumed by ${cmd.by ?? "user"}. ${left} ${left === 1 ? "chunk" : "chunks"} to go.`);
+      break;
+    }
+    case "resize": {
+      const parts = [];
+      if (cmd.concurrency && cmd.concurrency >= 1 && cmd.concurrency !== run.config.concurrency) {
+        run.config.concurrency = Math.floor(cmd.concurrency);
+        if (run.throttle && run.throttle.limit > run.config.concurrency)
+          delete run.throttle;
+        parts.push(`${run.config.concurrency} at a time`);
+      }
+      if (cmd.chunkSeconds && cmd.chunkSeconds > 0 && cmd.chunkSeconds !== run.config.chunkSeconds) {
+        if (run.status !== "paused") {
+          log(run, now, "warn", "Chunk size not changed: pause the run first.");
+        } else {
+          const r = replanUnstarted(run.chunks, cmd.chunkSeconds, `r${now.toString(36)}_`);
+          run.chunks = r.chunks;
+          run.config.chunkSeconds = cmd.chunkSeconds;
+          if (cmd.targetEvents)
+            run.config.targetEvents = cmd.targetEvents;
+          else
+            delete run.config.targetEvents;
+          if (cmd.chunkLabel)
+            run.config.chunkLabel = cmd.chunkLabel;
+          parts.push(`${r.removed} unstarted ${r.removed === 1 ? "chunk" : "chunks"} re-planned as ${r.added} of ${run.config.chunkLabel}`);
+        }
+      }
+      if (parts.length)
+        log(run, now, "info", `Changed by ${cmd.by ?? "user"}: ${parts.join("; ")}. Finished and running chunks are unchanged.`);
+      break;
+    }
+    case "retry": {
+      let n = 0;
+      for (const c of run.chunks) {
+        if (c.status === "failed" || c.status === "canceled" || c.status === "pending" || c.status === "launching") {
+          resetChunk(c);
+          n++;
+        }
+      }
+      if (run.cache) {
+        for (const k of ["create", "verify"])
+          if (run.cache[k] !== "completed" && run.cache[k] !== "skipped")
+            run.cache[k] = "pending";
+        if (n > 0 && run.cache.verify !== "skipped") {
+          run.cache.verify = "pending";
+          delete run.cache.verifyCount;
+          delete run.cache.verifyStableAt;
+        }
+        delete run.cache.error;
+      }
+      const allDone = leafChunks(run.chunks).every((c) => c.status === "completed");
+      run.status = allDone && run.cache?.verify === "completed" ? "waiting_to_send" : "running";
+      delete run.finishedAt;
+      delete run.alerted;
+      delete run.countCheck;
+      reactivateRouting(run);
+      log(run, now, "info", n ? `Retrying ${n} unfinished ${n === 1 ? "chunk" : "chunks"}.` : "Resuming.");
+      break;
+    }
+    case "retryFailed": {
+      const failed = leafChunks(run.chunks).filter((c) => c.status === "failed");
+      if (!failed.length)
+        break;
+      for (const c of failed)
+        resetChunk(c);
+      if (run.cache && run.cache.verify !== "completed" && run.cache.verify !== "skipped") {
+        run.cache.verify = "pending";
+        delete run.cache.verifyCount;
+        delete run.cache.verifyStableAt;
+        delete run.cache.error;
+      }
+      if (run.status !== "running" && run.status !== "paused") {
+        const allDone = leafChunks(run.chunks).every((c) => c.status === "completed");
+        run.status = allDone && run.cache?.verify === "completed" ? "waiting_to_send" : "running";
+        delete run.finishedAt;
+        delete run.alerted;
+        reactivateRouting(run);
+      }
+      delete run.countCheck;
+      log(run, now, "info", `Retrying ${failed.length} failed ${failed.length === 1 ? "chunk" : "chunks"}.`);
+      break;
+    }
+    case "send": {
+      if (!run.cache || !run.config.lake)
+        break;
+      const ready = leafChunks(run.chunks).every((c) => c.status === "completed") && run.cache.verify === "completed";
+      if (!ready) {
+        log(run, now, "warn", "Send ignored: the cache is not complete and verified yet.");
+        break;
+      }
+      if (run.cache.send === "running" || run.cache.sendRequested && run.cache.send !== "failed" && run.cache.send !== "completed") {
+        log(run, now, "info", `Send requested by ${cmd.by ?? "user"} ignored: a send is already under way.`);
+        break;
+      }
+      run.cache.sendRequested = true;
+      if (run.cache.send !== "completed")
+        run.cache.send = "pending";
+      if (run.cache.cleanup === "failed")
+        run.cache.cleanup = "pending";
+      delete run.cache.error;
+      run.status = "waiting_to_send";
+      delete run.finishedAt;
+      if (run.streamSetup?.some((x) => x.cleanup !== "pending"))
+        reactivateRouting(run);
+      const failedBatches = run.cache.deliveries?.filter((b) => b.status === "failed").length ?? 0;
+      log(run, now, "info", run.config.lake.destinations?.length ? failedBatches ? `Delivery of ${failedBatches} failed ${failedBatches === 1 ? "batch" : "batches"} requested again by ${cmd.by ?? "user"}.` : `Delivery requested by ${cmd.by ?? "user"}.` : `Send to Stream requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
+    case "cleanupStream": {
+      if (!TERMINAL.has(run.status))
+        break;
+      let n = 0;
+      for (const x of run.streamSetup ?? []) {
+        if (x.shared)
+          continue;
+        if (x.cleanup === "failed" || x.written && (x.cleanup === "skipped" || x.cleanup === "completed" && cmd.cleanupMode === "remove")) {
+          x.cleanup = "pending";
+          if (cmd.cleanupMode)
+            x.cleanupMode = cmd.cleanupMode;
+          delete x.error;
+          routingRetryDone(x);
+          n++;
+        }
+      }
+      if (n)
+        log(run, now, "info", `Stream Route cleanup requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
+    case "deleteCache": {
+      if (!run.cache || !run.config.lake)
+        break;
+      await deps.api.deleteDataset(run.config.lake.lakeId, run.config.lake.datasetId);
+      run.cache.cleanup = "completed";
+      log(run, now, "info", `Cache dataset ${run.config.lake.datasetId} deleted.`);
+      break;
+    }
+  }
+  if (!wasActive && needsEngine(run))
+    run.activatedAt = now;
+  run.updatedAt = now;
+  return run;
+}
+async function stepRun(input, deps) {
+  const sendPending = input.status === "waiting_to_send" && !!input.cache?.sendRequested;
+  const paused = input.status === "paused";
+  const cancels = !!input.pendingCancels?.length;
+  const alertDue = TERMINAL.has(input.status) && !!input.config.alert && !input.alerted;
+  const cleanupDue = TERMINAL.has(input.status) && routingCleanupDue(input, deps.now());
+  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue)
+    return { run: input, changed: false };
+  const run = clone(input);
+  const before = JSON.stringify(run);
+  const now = deps.now();
+  run.startedAt ??= now;
+  try {
+    await retryCancels(run, deps);
+    if ((run.status === "running" || run.status === "waiting_to_send" && run.cache?.sendRequested) && routingPending(run).length && !waitingToStart(run, now)) {
+      const ready = await setupStreamRouting(run, deps);
+      if (!ready)
+        return finishAfterAlert(run, before, now, deps);
+    }
+    if (run.status === "running" && waitingToStart(run, now)) {
+      if (!run.log.some((l) => l.message.startsWith("Starts at")))
+        log(run, now, "info", `Starts at ${new Date(run.startAt).toISOString().replace("T", " ").slice(0, 16)} UTC.`);
+      return finish(run, before, now, deps);
+    }
+    if (run.status === "running" || run.status === "paused") {
+      if (run.status === "running" && run.cache && run.config.lake && run.cache.create !== "completed") {
+        const ok = await createCache(run, deps);
+        if (!ok)
+          return finishAfterAlert(run, before, now, deps);
+      }
+      if (run.status === "running" && run.cache && run.config.export?.create && run.cache.create === "pending") {
+        const ok = await createExportDataset(run, deps);
+        if (!ok)
+          return finishAfterAlert(run, before, now, deps);
+      }
+      if (run.status === "running" && run.cache && newEngineDestinations(run.config.lake?.destinations).length)
+        await requestDestinationEngines(run, deps);
+      await pollChunks(run, deps);
+      if (run.config.adaptive)
+        adaptChunks(run, now);
+      if (run.engine === deps.engine && run.status === "running")
+        await launchChunks(run, deps);
+      const leaves = leafChunks(run.chunks);
+      if (leaves.every(isChunkTerminal)) {
+        const anyFailed = leaves.some((c) => c.status !== "completed");
+        if (run.countCheck && (run.countCheck.state === "pending" || run.countCheck.state === "running")) {
+          await checkCounts(run, deps);
+        } else if (anyFailed) {
+          setFinal(run, "completed_with_errors", now);
+          log(run, now, "warn", "Some chunks did not complete. Use Retry to run them again.");
+        } else if (run.config.delivery === "export" && run.cache?.verify !== "skipped") {
+          await verifyExport(run, deps);
+        } else if (!run.config.lake) {
+          log(run, now, "info", "All chunks completed.");
+          finalize(run, "completed", now);
+        } else {
+          await verifyCache(run, deps);
+        }
+      }
+    }
+    if (run.status === "waiting_to_send" && run.cache?.sendRequested) {
+      if (run.config.lake?.destinations?.length)
+        await deliverAll(run, deps);
+      else
+        await sendAndCleanup(run, deps);
+    }
+    if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now()))
+      await cleanupStreamRouting(run, deps);
+    if (TERMINAL.has(run.status) && run.config.alert && !run.alerted)
+      await raiseAlert(run, deps);
+  } catch (e) {
+    const msg = errMessage(e);
+    const last = run.log[run.log.length - 1];
+    if (last?.message !== `Engine error: ${msg}`)
+      log(run, now, "error", `Engine error: ${msg}`);
+  }
+  return finish(run, before, now, deps);
+}
+async function finishAfterAlert(run, before, now, deps) {
+  if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now()))
+    await cleanupStreamRouting(run, deps).catch(() => void 0);
+  if (TERMINAL.has(run.status) && run.config.alert && !run.alerted)
+    await raiseAlert(run, deps).catch(() => void 0);
+  return finish(run, before, now, deps);
+}
+function finish(run, before, now, deps) {
+  const changed = JSON.stringify(run) !== before;
+  run.heartbeat = { by: deps.engine, at: now };
+  if (changed)
+    run.updatedAt = now;
+  return { run, changed };
+}
+function setFinal(run, status, now) {
+  run.status = status;
+  run.finishedAt = now;
+}
+var CREATE_RETRY_MS = 15 * 6e4;
+function isTransient(e) {
+  if (e instanceof ApiError)
+    return e.status === 408 || e.status === 429 || e.status >= 500;
+  return e instanceof TypeError || e instanceof Error && /fetch failed|network|ECONNRESET|ETIMEDOUT|socket hang up|aborted/i.test(e.message);
+}
+function waitOnTransient(run, now, e, what) {
+  const cache = run.cache;
+  if (!isTransient(e))
+    return false;
+  cache.createErrorSince ??= now;
+  if (now - cache.createErrorSince > CREATE_RETRY_MS)
+    return false;
+  const tries = cache.createRetries = (cache.createRetries ?? 0) + 1;
+  cache.createRetryAt = now + backoffMs(tries, 5e3, 12e4) + (e instanceof ApiError && e.retryAfterMs ? Math.min(e.retryAfterMs, 12e4) : 0);
+  if (tries === 1)
+    log(run, now, "warn", `Could not create ${what} yet (${errMessage(e)}). Trying again for up to ${CREATE_RETRY_MS / 6e4} minutes.`);
+  return true;
+}
+function createDue(run, now) {
+  return (run.cache?.createRetryAt ?? 0) <= now;
+}
+function createDone(run) {
+  delete run.cache.createErrorSince;
+  delete run.cache.createRetries;
+  delete run.cache.createRetryAt;
+}
+async function createCache(run, deps) {
+  const lake = run.config.lake;
+  const cache = run.cache;
+  const now = deps.now();
+  if (!createDue(run, now))
+    return false;
+  try {
+    const conflict = lakeNameConflict(lake.datasetId, await deps.api.listDatasets(lake.lakeId));
+    if (conflict)
+      throw new Error(conflict);
+    const created = await deps.api.createDataset(
+      lake.lakeId,
+      lake.datasetId,
+      lake.retentionDays,
+      `Temporary cache for a Search Splitter run (${run.config.name}). Safe to delete once the run is finished.`,
+      lake.searchVersion
+    );
+    cache.create = "completed";
+    createDone(run);
+    log(run, now, "info", created ? `Created cache dataset ${lake.datasetId}.` : `Cache dataset ${lake.datasetId} already exists; reusing it.`);
+    return true;
+  } catch (e) {
+    if (waitOnTransient(run, now, e, "the Lake dataset"))
+      return false;
+    cache.create = "failed";
+    cache.error = `Could not create the Lake dataset: ${errMessage(e)}`;
+    setFinal(run, "failed", now);
+    log(run, now, "error", cache.error);
+    return false;
+  }
+}
+async function pollChunks(run, deps) {
+  const timeoutMs = run.config.jobTimeoutMinutes * 6e4;
+  for (const c of run.chunks) {
+    const now = deps.now();
+    if (c.status === "launching" && !c.jobId) {
+      if ((c.launchedAt ?? 0) + LAUNCH_GRACE_MS > now)
+        continue;
+      if (writesAsItRuns(run.config.delivery)) {
+        c.status = "failed";
+        c.completedAt = now;
+        c.error = `The engine stopped while launching this chunk, so it may or may not have run and ${run.config.delivery === "export" ? "written events to the dataset" : "sent events"}. Check the destination, then use Retry if needed.`;
+        log(run, now, "error", c.error, c.id);
+      } else {
+        c.status = "pending";
+        log(run, now, "warn", "Launch was interrupted; launching again.", c.id);
+      }
+      continue;
+    }
+    if (c.status !== "running" || !c.jobId)
+      continue;
+    if (deps.canSpend && !deps.canSpend(3))
+      return;
+    let status;
+    try {
+      status = await deps.api.jobStatus(c.jobId);
+      delete c.pollErrors;
+    } catch (e) {
+      const safe2 = retrySafe(run);
+      const unsure = safe2 ? "" : ` It may have ${run.config.delivery === "export" ? "written events to the dataset" : "sent events"}, so it was not run again automatically. Check the destination, then use Retry if needed.`;
+      if (e instanceof ApiError && e.status === 404) {
+        failAttempt(run, c, now, `The search job no longer exists in Cribl Search.${unsure}`, safe2);
+      } else if ((c.pollErrors = (c.pollErrors ?? 0) + 1) >= MAX_POLL_ERRORS) {
+        const jobId = c.jobId;
+        const canceled = await deps.api.cancelJob(jobId);
+        if (!canceled)
+          rememberCancel(run, jobId);
+        failAttempt(run, c, now, `Could not check the job status: ${errMessage(e)}${unsure}`, safe2);
+      }
+      continue;
+    }
+    c.jobStatus = status;
+    if (!isTerminalJobStatus(status)) {
+      if (status === "running" && run.config.stallMinutes && progressDue(c, now) && (!deps.canSpend || deps.canSpend(4))) {
+        const p = await deps.api.jobProgress(c.jobId);
+        if (p)
+          recordProgress(c, p.value, p.out, now);
+      }
+      if (status === "running" && isStalled(c, run.config.stallMinutes, now)) {
+        await handleStall(run, c, now, deps);
+        continue;
+      }
+      if (c.startedAt && now - c.startedAt > timeoutMs) {
+        if (!await deps.api.cancelJob(c.jobId))
+          rememberCancel(run, c.jobId);
+        if (run.config.adaptive && run.config.delivery === "search") {
+          const halves = splitChunk(c, run.config.minChunkSeconds);
+          if (halves) {
+            c.status = "split";
+            c.completedAt = now;
+            c.error = `Timed out after ${run.config.jobTimeoutMinutes} minutes.`;
+            run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...halves);
+            log(run, now, "info", `Timed out after ${run.config.jobTimeoutMinutes} minutes. Split into ${halves[0].id} and ${halves[1].id} (adaptive chunk sizing).`, c.id);
+            continue;
+          }
+        }
+        failAttempt(run, c, now, `Timed out after ${run.config.jobTimeoutMinutes} minutes.`, !writesAsItRuns(run.config.delivery));
+      }
+      continue;
+    }
+    if (status !== "completed") {
+      const reason = await deps.api.jobFailureReason(c.jobId) ?? `The search ${status}.`;
+      const hint = permissionHint(reason);
+      if (hint) {
+        permissionFailure(run, c, now, hint);
+      } else if (isQueueFull(reason)) {
+        delete c.jobId;
+        throttle(run, c, now, run.chunks.filter((x) => x.status === "running" || x.status === "launching").length, reason);
+      } else if (status === "canceled") {
+        failAttempt(run, c, now, reason, false);
+      } else if (retrySafe(run)) {
+        failAttempt(run, c, now, reason, true);
+      } else {
+        const m = run.config.delivery === "direct" ? await deps.api.sendMetrics(c.jobId).catch(() => void 0) : void 0;
+        const nothingSent = !!m && (m.sent ?? 0) === 0 && (m.dropped ?? 0) === 0;
+        failAttempt(
+          run,
+          c,
+          now,
+          nothingSent ? reason : `${reason} It may already have ${run.config.delivery === "export" ? "written some events to the dataset" : "sent some events"}, so it was not run again automatically. Check the destination, then use Retry if needed.`,
+          nothingSent
+        );
+      }
+      continue;
+    }
+    await completeChunk(run, c, deps);
+  }
+}
+async function handleStall(run, c, now, deps) {
+  const jobId = c.jobId;
+  if (!await deps.api.cancelJob(jobId))
+    rememberCancel(run, jobId);
+  c.stalls = (c.stalls ?? 0) + 1;
+  const mins = run.config.stallMinutes;
+  const why = `Made no progress for ${mins} minutes, so its search was canceled${c.stalls > 1 ? ` (stall ${c.stalls})` : ""}.`;
+  const safe2 = retrySafe(run) || run.config.delivery === "direct" && (c.progress?.out ?? 0) === 0;
+  if (safe2 && c.stalls >= 2) {
+    const halves = splitChunk(c, run.config.minChunkSeconds);
+    if (halves) {
+      c.lastJobId = jobId;
+      c.status = "split";
+      c.completedAt = now;
+      c.error = why;
+      run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...halves);
+      log(run, now, "warn", `${why} It stalled before too, so it was split into ${halves[0].id} and ${halves[1].id}.`, c.id);
+      return;
+    }
+  }
+  failAttempt(
+    run,
+    c,
+    now,
+    safe2 ? why : `${why} It may already have ${run.config.delivery === "export" ? "written some events to the dataset" : "sent some events"}, so it was not run again automatically. Check the destination, then use Retry if needed.`,
+    safe2
+  );
+}
+async function completeChunk(run, c, deps) {
+  const now = deps.now();
+  const { delivery, rowLimit } = run.config;
+  if (delivery === "direct") {
+    const m = await deps.api.sendMetrics(c.jobId);
+    c.sentCount = m?.sent;
+    c.droppedCount = m?.dropped;
+    c.eventCount = m?.sent ?? (run.config.send?.tee ? await deps.api.resultCount(c.jobId) : void 0);
+  } else if (delivery === "search") {
+    c.eventCount = await deps.api.resultCount(c.jobId);
+  } else if (delivery === "export") {
+    if (run.config.export?.tee) {
+      c.eventCount = await deps.api.resultCount(c.jobId);
+      c.sentCount = c.eventCount;
+    } else {
+      const m = await deps.api.exportStats(c.jobId);
+      c.sentCount = m?.sent;
+      c.droppedCount = m?.dropped;
+      c.eventCount = m?.sent;
+    }
+  } else if (delivery === "lake") {
+    const m = await deps.api.exportStats(c.jobId).catch(() => void 0);
+    if (m?.sent !== void 0)
+      c.writtenCount = m.sent;
+    else
+      delete c.writtenCount;
+  }
+  const atLimit = rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= rowLimit;
+  c.maybeTruncated = atLimit && rowLimitApplies(run.config);
+  c.countIsMinimum = atLimit && keptResultsCapCount(run.config);
+  if (!c.countIsMinimum)
+    delete c.countIsMinimum;
+  c.completedAt = now;
+  c.jobStatus = "completed";
+  delete c.error;
+  if (c.maybeTruncated && run.config.autoSplit && delivery === "search" && trySplit(run, c, now))
+    return;
+  c.status = "completed";
+  if (c.droppedCount) {
+    c.error = `${c.droppedCount.toLocaleString()} events were dropped by the ${delivery === "export" ? "export" : "send"} operator.`;
+    log(run, now, "warn", c.error, c.id);
+  }
+  if (c.maybeTruncated) {
+    log(run, now, "warn", `Returned ${c.eventCount?.toLocaleString()} events, at or above the row limit. Results may be truncated.`, c.id);
+  }
+  if (c.countIsMinimum) {
+    log(run, now, "info", `The search job kept only the first ${c.eventCount?.toLocaleString()} results (tee=true), so at least that many events were exported. The export itself wrote every event${run.config.export?.tag ? "; the exact count follows when the run finishes" : ""}.`, c.id);
+  }
+}
+function trySplit(run, c, now) {
+  const halves = splitChunk(c, run.config.minChunkSeconds);
+  if (!halves) {
+    log(run, now, "warn", "Hit the row limit but is already at the minimum chunk size, so it was not split.", c.id);
+    return false;
+  }
+  c.status = "split";
+  const idx = run.chunks.indexOf(c);
+  run.chunks.splice(idx + 1, 0, ...halves);
+  log(run, now, "info", `Hit the row limit (${c.eventCount?.toLocaleString()} events). Split into ${halves[0].id} and ${halves[1].id}.`, c.id);
+  return true;
+}
+function retrySafe(run) {
+  if (!writesAsItRuns(run.config.delivery))
+    return true;
+  return run.config.delivery === "export" && !!run.config.export?.tag;
+}
+function isQueueFull(reason) {
+  return /queue limit reached|search queue (is )?full|too many (concurrent|queued) searches/i.test(reason);
+}
+function throttle(run, c, now, inFlight, reason, retryAfterMs2) {
+  c.attempts -= 1;
+  if (c.tries)
+    c.tries -= 1;
+  c.status = "pending";
+  c.jobStatus = "throttled";
+  c.throttles = (c.throttles ?? 0) + 1;
+  c.notBefore = now + Math.max(backoffMs(c.throttles), Math.min(retryAfterMs2 ?? 0, 10 * 6e4));
+  delete c.pollErrors;
+  const lowered = Math.max(1, Math.min(run.throttle?.limit ?? run.config.concurrency, inFlight || 1) - (inFlight > 1 ? 1 : 0));
+  if (!run.throttle || lowered < run.throttle.limit) {
+    run.throttle = { limit: lowered, at: now };
+    log(run, now, "warn", `${reason ? `${reason} ` : ""}Cribl Search is throttling new searches; running at most ${lowered} at a time for now, and raising it again as searches are accepted.`, c.id);
+  } else
+    run.throttle.at = now;
+}
+function rememberCancel(run, jobId) {
+  run.pendingCancels = [.../* @__PURE__ */ new Set([...run.pendingCancels ?? [], jobId])].slice(-200);
+}
+async function retryCancels(run, deps) {
+  if (!run.pendingCancels?.length)
+    return;
+  const left = [];
+  for (const id of run.pendingCancels) {
+    if (deps.canSpend && !deps.canSpend(2)) {
+      left.push(id);
+      continue;
+    }
+    if (!await deps.api.cancelJob(id))
+      left.push(id);
+  }
+  if (left.length)
+    run.pendingCancels = left;
+  else {
+    delete run.pendingCancels;
+    log(run, deps.now(), "info", "Canceled the searches that could not be canceled earlier.");
+  }
+}
+async function launchChunks(run, deps) {
+  const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
+  const now0 = deps.now();
+  if (run.throttle && now0 - run.throttle.at >= THROTTLE_RECOVER_MS) {
+    run.throttle = { limit: run.throttle.limit + 1, at: now0 };
+    if (run.throttle.limit >= run.config.concurrency) {
+      delete run.throttle;
+      log(run, now0, "info", `Cribl Search stopped throttling; back to ${run.config.concurrency} at a time.`);
+    }
+  }
+  const pending = run.chunks.some((c) => c.status === "pending");
+  const flow = tuneFlow(run, now0, pending);
+  if (flow.message)
+    log(run, now0, "info", flow.message);
+  const limit = Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity, flow.limit);
+  let slots = Math.max(0, limit - inFlight);
+  if (!slots)
+    return;
+  const gapMs = (run.config.launchGapSeconds ?? 0) * 1e3;
+  for (const c of launchOrder(run.chunks, run.config.order)) {
+    if (!slots)
+      return;
+    const now = deps.now();
+    if (c.status !== "pending" || (c.notBefore ?? 0) > now)
+      continue;
+    if (gapMs && run.lastLaunchAt && now - run.lastLaunchAt < gapMs)
+      return;
+    if (deps.canSpend && !deps.canSpend(4))
+      return;
+    c.attempts += 1;
+    c.tries = Math.max((c.tries ?? 0) + 1, c.attempts);
+    c.status = "launching";
+    c.launchedAt = now;
+    delete c.jobId;
+    delete c.error;
+    if (run.config.delivery === "lake" || run.config.delivery === "export" && run.config.export?.tag)
+      c.cacheTag = newCacheTag(run.id, c.id, c.tries);
+    if (deps.checkpoint) {
+      try {
+        await deps.checkpoint(run);
+      } catch (e) {
+        c.attempts -= 1;
+        if (c.tries)
+          c.tries -= 1;
+        c.status = "pending";
+        delete c.launchedAt;
+        delete c.cacheTag;
+        c.notBefore = now + 15e3;
+        log(run, now, "warn", `Could not save the launch before starting it (${errMessage(e)}); trying again shortly.`, c.id);
+        return;
+      }
+    }
+    try {
+      const query = chunkQuery(run.config, run.id, c.cacheTag);
+      const id = await deps.api.createJob(query, c.earliest, c.latest);
+      c.jobId = id;
+      c.status = "running";
+      c.jobStatus = "new";
+      c.startedAt = deps.now();
+      run.lastLaunchAt = c.startedAt;
+      delete c.progress;
+      delete c.notBefore;
+      delete c.throttles;
+      slots--;
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+        throttle(run, c, now, inFlight, void 0, e.retryAfterMs);
+        return;
+      }
+      const msg = errMessage(e);
+      const hint = permissionHint(msg);
+      if (hint) {
+        permissionFailure(run, c, now, hint);
+        if (run.engine !== deps.engine)
+          return;
+      } else if (!retrySafe(run) && !(e instanceof ApiError && e.status >= 400 && e.status < 500)) {
+        failAttempt(run, c, now, `${msg} The search may have started anyway, so it was not run again automatically. Check the destination and Cribl Search's job list, then use Retry if needed.`, false);
+      } else {
+        failAttempt(run, c, now, msg, true);
+      }
+    }
+  }
+}
+async function verifyCache(run, deps) {
+  const cache = run.cache;
+  const lake = run.config.lake;
+  const now = deps.now();
+  if (cache.verify === "completed") {
+    finalize(run, "waiting_to_send", now);
+    return;
+  }
+  if (cache.verify === "pending" || cache.verify === "failed") {
+    cache.verify = "running";
+    cache.verifyStartedAt = now;
+    delete cache.verifyCount;
+    delete cache.verifyStableAt;
+    delete cache.verifyNextAt;
+    delete cache.verifyJobId;
+    delete cache.error;
+    log(run, now, "info", "All chunks saved to the cache. Counting events until the totals settle.");
+  }
+  const leaves = leafChunks(run.chunks);
+  const tags = leaves.map((c) => c.cacheTag).filter((t) => !!t);
+  const counts = await settleCount(run, deps, verifyQuery(lake.datasetId, tags), "the cache");
+  if (!counts)
+    return;
+  const { byTag, total } = counts;
+  const short = leaves.filter((c) => c.cacheTag && c.writtenCount !== void 0 && (byTag.get(c.cacheTag) ?? 0) < c.writtenCount);
+  if (short.length) {
+    const missing = short.reduce((n, c) => n + c.writtenCount - (byTag.get(c.cacheTag) ?? 0), 0);
+    const msg = `The cache shows ${missing.toLocaleString()} fewer events than ${short.length === 1 ? `chunk ${short[0].id}` : `${short.length} chunks`} reported writing.`;
+    if (now - (cache.verifyStartedAt ?? now) > VERIFY_DEADLINE_MS) {
+      verifyFailedOrWait(run, now, `${msg} Check the cache dataset before sending.`, true);
+      return;
+    }
+    cache.verifyStableAt = void 0;
+    cache.verifyNextAt = now + VERIFY_INTERVAL_MS;
+    const last = run.log[run.log.length - 1];
+    if (!last?.message.startsWith("The cache shows"))
+      log(run, now, "info", `${msg} Waiting for Lake to make them searchable.`);
+    return;
+  }
+  const limit = run.config.rowLimit;
+  let split = 0;
+  for (const c of leaves) {
+    if (!c.cacheTag)
+      continue;
+    c.eventCount = byTag.get(c.cacheTag) ?? 0;
+    c.maybeTruncated = limit > 0 && c.eventCount >= limit && rowLimitApplies(run.config);
+    if (c.maybeTruncated && run.config.autoSplit && trySplit(run, c, now))
+      split++;
+  }
+  if (split) {
+    cache.verify = "pending";
+    delete cache.verifyCount;
+    delete cache.verifyStableAt;
+    delete cache.verifyNextAt;
+    log(run, now, "info", `Split ${split} ${split === 1 ? "chunk" : "chunks"} that hit the row limit; running the halves.`);
+    return;
+  }
+  cache.verify = "completed";
+  delete cache.verifyNextAt;
+  cache.note = total === 0 ? "The cache is empty. If your search should have matched events, check the query and time range before sending." : `The cache holds ${total.toLocaleString()} events across ${leaves.length} ${leaves.length === 1 ? "chunk" : "chunks"}.`;
+  log(run, now, "info", cache.note);
+  finalize(run, "waiting_to_send", now);
+}
+function enterWaitingToSend(run, now) {
+  const cache = run.cache;
+  run.status = "waiting_to_send";
+  if (!run.config.lake?.autoSend || cache.sendRequested)
+    return;
+  const button = run.config.lake.destinations?.length ? "Deliver" : "Send to Stream";
+  if ((cache.verifyCount ?? 0) === 0) {
+    log(run, now, "warn", `Auto-send skipped because the cache is empty. Check the query and time range, then choose ${button} if this is expected.`);
+  } else if (run.countCheck?.mismatched?.length) {
+    log(run, now, "warn", `Auto-send skipped because some chunks differ from the source. Check the Validation tab, then choose ${button} if this is expected.`);
+  } else {
+    cache.sendRequested = true;
+    log(run, now, "info", "Sending automatically (auto-send is on).");
+  }
+}
+function finalize(run, status, now) {
+  if (run.config.verifyCounts && run.countCheck?.state !== "completed" && run.countCheck?.state !== "failed") {
+    run.countCheck = { state: "pending", then: status, startedAt: now };
+    log(run, now, "info", "Counting what the query matches in each chunk, to compare with what was delivered (Verify counts).");
+    return;
+  }
+  if (status === "waiting_to_send")
+    enterWaitingToSend(run, now);
+  else
+    setFinal(run, status, now);
+}
+async function checkCounts(run, deps) {
+  const cc = run.countCheck;
+  const now = deps.now();
+  cc.state = "running";
+  const leaves = leafChunks(run.chunks);
+  for (const c of leaves) {
+    const k = c.check;
+    if (!k?.jobId)
+      continue;
+    if (deps.canSpend && !deps.canSpend(3))
+      return;
+    let status;
+    try {
+      status = await deps.api.jobStatus(k.jobId);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        delete k.jobId;
+        k.error = "The count search no longer exists.";
+      }
+      continue;
+    }
+    if (!isTerminalJobStatus(status))
+      continue;
+    const jobId = k.jobId;
+    delete k.jobId;
+    if (status !== "completed") {
+      const reason = await deps.api.jobFailureReason(jobId).catch(() => void 0) ?? `The count search ${status}.`;
+      if (isQueueFull(reason))
+        k.tries = Math.max(0, (k.tries ?? 1) - 1);
+      k.error = reason;
+      continue;
+    }
+    try {
+      const { rows } = await deps.api.results(jobId, 10);
+      const n = Number(rows[0]?.n ?? 0);
+      if (Number.isFinite(n)) {
+        k.source = n;
+        delete k.error;
+      } else
+        k.error = "The count search returned no number.";
+    } catch (e) {
+      k.error = `Could not read the count: ${errMessage(e)}`;
+    }
+  }
+  let inFlight = leaves.filter((c) => c.check?.jobId).length;
+  for (const c of chunksToCount(leaves)) {
+    if (inFlight >= run.config.concurrency)
+      break;
+    if (c.check?.jobId)
+      continue;
+    if (deps.canSpend && !deps.canSpend(4))
+      return;
+    const k = c.check ??= {};
+    k.tries = (k.tries ?? 0) + 1;
+    try {
+      k.jobId = await deps.api.createJob(sourceCountQuery(run.config.query), c.earliest, c.latest);
+      inFlight++;
+    } catch (e) {
+      k.error = errMessage(e);
+      if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+        k.tries -= 1;
+        return;
+      }
+    }
+  }
+  if (leaves.some((c) => c.check?.jobId) || chunksToCount(leaves).length)
+    return;
+  Object.assign(cc, compareCounts(run, leaves), { finishedAt: now });
+  const failedChecks = leaves.filter((c) => c.status === "completed" && c.check?.source === void 0).length;
+  cc.state = failedChecks && !cc.checked ? "failed" : "completed";
+  const line = describeCheck(cc);
+  log(run, now, cc.mismatched?.length || failedChecks ? "warn" : "info", `Verify counts: ${line}${failedChecks ? ` ${failedChecks} count ${failedChecks === 1 ? "search" : "searches"} failed.` : ""}`);
+  for (const id of cc.mismatched ?? []) {
+    const c = leaves.find((x) => x.id === id);
+    const got = deliveredCount(run, c);
+    log(run, now, "warn", `Source has ${c.check.source.toLocaleString()} events; ${got.n.toLocaleString()} ${got.how}.`, c.id);
+  }
+  const then = cc.then === "completed" && (cc.mismatched?.length || failedChecks) ? "completed_with_errors" : cc.then;
+  if (then === "waiting_to_send")
+    enterWaitingToSend(run, now);
+  else
+    setFinal(run, then, now);
+}
+async function settleCount(run, deps, query, what) {
+  const cache = run.cache;
+  const now = deps.now();
+  if (cache.verifyNextAt && cache.verifyNextAt > now)
+    return void 0;
+  if (deps.canSpend && !deps.canSpend(4))
+    return void 0;
+  if (!cache.verifyJobId) {
+    try {
+      cache.verifyJobId = await deps.api.createJob(query, run.config.earliest, run.config.latest);
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+        cache.verifyNextAt = now + 15e3;
+        return void 0;
+      }
+      verifyFailedOrWait(run, now, `Could not count ${what}: ${errMessage(e)}`);
+      return void 0;
+    }
+  }
+  let status;
+  try {
+    status = await deps.api.jobStatus(cache.verifyJobId);
+  } catch (e) {
+    delete cache.verifyJobId;
+    verifyFailedOrWait(run, now, `Could not count ${what}: ${errMessage(e)}`);
+    return void 0;
+  }
+  if (!isTerminalJobStatus(status))
+    return void 0;
+  const jobId = cache.verifyJobId;
+  delete cache.verifyJobId;
+  if (status !== "completed") {
+    verifyFailedOrWait(run, now, await deps.api.jobFailureReason(jobId) ?? `The count search ${status}.`);
+    return void 0;
+  }
+  const { rows } = await deps.api.results(jobId, 1e4);
+  const byTag = /* @__PURE__ */ new Map();
+  let total = 0;
+  for (const r of rows) {
+    const n = Number(r.n);
+    if (!Number.isFinite(n))
+      continue;
+    const tag = String(r.sc_try ?? "");
+    byTag.set(tag, (byTag.get(tag) ?? 0) + n);
+    total += n;
+  }
+  if (cache.verifyCount !== total || cache.verifyStableAt === void 0) {
+    if (cache.verifyCount !== total) {
+      cache.verifyCount = total;
+      cache.verifyStableAt = void 0;
+    } else {
+      cache.verifyStableAt = now;
+    }
+    cache.verifyNextAt = now + VERIFY_INTERVAL_MS;
+    if (cache.verifyStableAt === void 0 && now - (cache.verifyStartedAt ?? now) > VERIFY_DEADLINE_MS) {
+      verifyFailedOrWait(
+        run,
+        now,
+        `The number of events in ${what} was still changing after ${VERIFY_DEADLINE_MS / 6e4} minutes (${total.toLocaleString()} so far).`,
+        true
+      );
+      return void 0;
+    }
+    if (cache.verifyStableAt === void 0)
+      return void 0;
+  }
+  return { byTag, total };
+}
+var ENGINE_READY_TIMEOUT_MS = 60 * 6e4;
+var ENGINE_DEAD = /* @__PURE__ */ new Set(["failed", "terminated"]);
+async function createExportDataset(run, deps) {
+  const t = run.config.export;
+  const cache = run.cache;
+  const now = deps.now();
+  const what = t.kind === "search" ? "Search dataset" : "Lake dataset";
+  if (!createDue(run, now))
+    return false;
+  try {
+    if (t.kind === "search") {
+      const engineId = t.create.engineId;
+      if (t.create.newEngine && cache.engineRequestedAt === void 0) {
+        const created3 = await deps.api.createEngine(engineId, t.create.newEngine.tierSize, `Created by Search Splitter for run "${run.config.name}".`);
+        cache.engineRequestedAt = now;
+        log(run, now, "info", created3 ? `Requested lakehouse engine ${engineId} (${t.create.newEngine.tierSize}). Waiting for it to be Ready.` : `Lakehouse engine ${engineId} already exists; using it.`);
+      }
+      const engine = await deps.api.getEngine(engineId);
+      const status = engine?.status ?? (engine ? "ready" : "missing");
+      if (status !== cache.engineStatus) {
+        if (cache.engineStatus !== void 0 || status !== "ready")
+          log(run, now, "info", `Lakehouse engine ${engineId}: ${status}.`);
+        cache.engineStatus = status;
+      }
+      if (!engine || ENGINE_DEAD.has(status) || engine.deleting) {
+        throw new Error(!engine ? `Lakehouse engine ${engineId} was not found.` : `Lakehouse engine ${engineId} is ${engine.deleting ? "being deleted" : status}.`);
+      }
+      if (status !== "ready") {
+        const since = cache.engineRequestedAt ?? run.startedAt ?? now;
+        if (now - since > ENGINE_READY_TIMEOUT_MS) {
+          throw new Error(`Lakehouse engine ${engineId} was still ${status} after ${ENGINE_READY_TIMEOUT_MS / 6e4} minutes.`);
+        }
+        return false;
+      }
+      const created2 = await deps.api.createSearchDataset(t.datasetId, engineId, t.create.retentionDays, `Created by Search Splitter for run "${run.config.name}".`);
+      cache.create = "completed";
+      createDone(run);
+      log(run, now, "info", created2 ? `Created Search dataset ${t.datasetId} on engine ${engineId}.` : `Search dataset ${t.datasetId} already exists; exporting into it.`);
+      return true;
+    }
+    const conflict = lakeNameConflict(t.datasetId, await deps.api.listDatasets(t.lakeId ?? "default"));
+    if (conflict)
+      throw new Error(conflict);
+    const created = await deps.api.createDataset(
+      t.lakeId ?? "default",
+      t.datasetId,
+      t.create.retentionDays,
+      `Created by Search Splitter for run "${run.config.name}".`,
+      t.create.searchVersion
+    );
+    cache.create = "completed";
+    createDone(run);
+    log(run, now, "info", created ? `Created Lake dataset ${t.datasetId}${t.create.searchVersion ? ` (Search ${t.create.searchVersion})` : ""}.` : `Lake dataset ${t.datasetId} already exists; exporting into it.`);
+    return true;
+  } catch (e) {
+    if (waitOnTransient(run, now, e, `the ${what}`))
+      return false;
+    const hint = permissionHint(errMessage(e));
+    cache.create = "failed";
+    cache.error = clip(`Could not create the ${what}: ${hint ?? errMessage(e)}`);
+    setFinal(run, "failed", now);
+    log(run, now, "error", cache.error);
+    return false;
+  }
+}
+async function verifyExport(run, deps) {
+  const cache = run.cache;
+  const t = run.config.export;
+  const now = deps.now();
+  if (cache.verify === "pending" || cache.verify === "failed") {
+    cache.verify = "running";
+    cache.verifyStartedAt = now;
+    delete cache.verifyCount;
+    delete cache.verifyStableAt;
+    delete cache.verifyNextAt;
+    delete cache.verifyJobId;
+    delete cache.error;
+    log(run, now, "info", `All chunks exported. Counting the events in ${t.datasetId} until the totals settle.`);
+  }
+  const counts = await settleCount(run, deps, exportCountQuery(t.datasetId, run.id), `dataset ${t.datasetId}`);
+  if (!counts)
+    return;
+  const leaves = leafChunks(run.chunks);
+  const limit = run.config.rowLimit;
+  let kept = 0;
+  for (const c of leaves) {
+    if (!c.cacheTag)
+      continue;
+    c.eventCount = counts.byTag.get(c.cacheTag) ?? 0;
+    c.sentCount = c.eventCount;
+    c.maybeTruncated = limit > 0 && c.eventCount >= limit && rowLimitApplies(run.config);
+    delete c.countIsMinimum;
+    kept += c.eventCount;
+  }
+  cache.verify = "completed";
+  delete cache.verifyNextAt;
+  cache.verifyCount = kept;
+  cache.superseded = counts.total - kept;
+  const finalTags = new Set(leaves.map((c) => c.cacheTag));
+  cache.supersededTags = [...counts.byTag.keys()].filter((tag) => !finalTags.has(tag)).slice(0, 200);
+  cache.note = cache.superseded ? `${kept.toLocaleString()} events written to ${t.datasetId}. Another ${cache.superseded.toLocaleString()} come from attempts that were retried; the Validation tab has a query that excludes them.` : `${kept.toLocaleString()} events written to ${t.datasetId}.`;
+  log(run, now, cache.superseded ? "warn" : "info", cache.note);
+  finalize(run, cache.superseded || leaves.some((c) => c.maybeTruncated) ? "completed_with_errors" : "completed", now);
+}
+function verifyFailedOrWait(run, now, message, hard = false) {
+  const cache = run.cache;
+  if (hard || now - (cache.verifyStartedAt ?? now) > VERIFY_DEADLINE_MS) {
+    cache.verify = "failed";
+    cache.error = message;
+    setFinal(run, "completed_with_errors", now);
+    log(run, now, "error", message);
+    return;
+  }
+  cache.verifyNextAt = now + VERIFY_INTERVAL_MS;
+  log(run, now, "warn", `${message} Trying again.`);
+}
+async function sendAndCleanup(run, deps) {
+  const cache = run.cache;
+  const lake = run.config.lake;
+  const target = run.config.send;
+  const now = deps.now();
+  if (cache.send !== "completed") {
+    if (cache.send !== "running") {
+      if (deps.canSpend && !deps.canSpend(2))
+        return;
+      const tags = leafChunks(run.chunks).map((c) => c.cacheTag).filter((t) => !!t);
+      cache.send = "running";
+      delete cache.sendJobId;
+      if (deps.checkpoint)
+        await deps.checkpoint(run);
+      try {
+        cache.sendJobId = await deps.api.createJob(finalSendQuery(lake.datasetId, tags, target, run.config.maxResults, run.id), run.config.earliest, run.config.latest);
+        cache.sendJobStatus = "new";
+        log(run, now, "info", "Sending the cache to Stream in one search.");
+      } catch (e) {
+        if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+          cache.send = "pending";
+          return;
+        }
+        const hint = permissionHint(errMessage(e));
+        return sendFailed(run, now, hint ?? errMessage(e));
+      }
+      return;
+    }
+    if (!cache.sendJobId) {
+      return sendFailed(run, now, "The engine stopped while starting the send, so it may or may not have run.");
+    }
+    let status;
+    try {
+      status = await deps.api.jobStatus(cache.sendJobId);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404)
+        return sendFailed(run, now, "The send job no longer exists.");
+      return;
+    }
+    cache.sendJobStatus = status;
+    if (!isTerminalJobStatus(status))
+      return;
+    if (status !== "completed") {
+      const reason = await deps.api.jobFailureReason(cache.sendJobId) ?? `The send search ${status}.`;
+      return sendFailed(run, now, permissionHint(reason) ?? reason);
+    }
+    const m = await deps.api.sendMetrics(cache.sendJobId);
+    cache.sendEvents = m?.sent;
+    cache.sendDropped = m?.dropped;
+    cache.send = "completed";
+    log(
+      run,
+      now,
+      m?.dropped ? "warn" : "info",
+      m ? `Send finished: ${m.sent?.toLocaleString() ?? "?"} delivered, ${(m.dropped ?? 0).toLocaleString()} dropped.` : "Send finished."
+    );
+  }
+  await cleanupAndFinish(run, deps, now);
+}
+function routingOf(run, s) {
+  return routedTargets(run.config).find((t) => t.key === s.key)?.send.routing;
+}
+function routingPending(run) {
+  return (run.streamSetup ?? []).filter((s) => s.state === "pending");
+}
+function routingCleanupDue(run, now) {
+  return (run.streamSetup ?? []).some((s) => (s.cleanup === "pending" || s.cleanup === "running") && (s.retryAt ?? 0) <= now);
+}
+function routingWait(run, s, now, e, what) {
+  if (!isTransient(e))
+    return false;
+  s.errorSince ??= now;
+  if (now - s.errorSince > CREATE_RETRY_MS)
+    return false;
+  const tries = s.retries = (s.retries ?? 0) + 1;
+  s.error = `Trying again (attempt ${tries + 1}): could not ${what} yet: ${errMessage(e)}`;
+  s.retryAt = now + backoffMs(tries, 5e3, 12e4) + (e instanceof ApiError && e.retryAfterMs ? Math.min(e.retryAfterMs, 12e4) : 0);
+  if (tries === 1)
+    log(run, now, "warn", `Could not ${what} in Worker Group ${s.group} yet (${errMessage(e)}). Trying again for up to ${CREATE_RETRY_MS / 6e4} minutes.`);
+  return true;
+}
+function routingRetryDone(s) {
+  delete s.errorSince;
+  delete s.retries;
+  delete s.retryAt;
+}
+function sameVersion(a, b) {
+  return !!a && !!b && (a.startsWith(b) || b.startsWith(a));
+}
+async function setupStreamRouting(run, deps) {
+  for (const s of routingPending(run)) {
+    const now = deps.now();
+    if ((s.retryAt ?? 0) > now)
+      continue;
+    const r = routingOf(run, s);
+    try {
+      if (!s.deployedAt) {
+        const input = await deps.api.streamInput(s.group, CRIBL_HTTP_ID);
+        const chk = checkCriblHttp(input);
+        const enable = chk.state === "disabled" && !!r?.enableSource;
+        if (chk.state !== "ok" && !enable)
+          throw new SetupRefused(chk.text);
+        const rawOutputs = await deps.api.streamOutputs(s.group);
+        const outputs = new Set(rawOutputs.map((o) => String(o.id)));
+        const missing = s.outputs.filter((o) => !outputs.has(o));
+        if (missing.length)
+          throw new SetupRefused(`Worker Group ${s.group} has no Destination ${missing.join(", ")}.`);
+        if (!await deps.api.streamPipelineExists(s.group, PASSTHRU))
+          throw new SetupRefused(`Worker Group ${s.group} has no ${PASSTHRU} Pipeline. Restore Stream's default passthru Pipeline, or set up Stream yourself.`);
+        const files = configFiles(s.group, { router: !!s.routerId, input: enable || s.enabledSource });
+        if (s.shared && !enable && !s.written) {
+          const table2 = await deps.api.routesTable(s.group);
+          const inPlace = routeInPlace(table2, buildRoute(s, run.config.name)) && (!s.routerId || routerInPlace(rawOutputs, buildRouter(s)));
+          if (inPlace) {
+            const pending = pendingConflicts(await deps.api.versionStatus(s.group), files);
+            if (!pending.length) {
+              s.state = "ready";
+              delete s.error;
+              s.reused = true;
+              routingRetryDone(s);
+              log(run, now, "info", `Using the reusable Route ${s.routeId} already in Worker Group ${s.group} (${s.routerId ? `Output Router ${s.routerId} to ${s.outputs.join(", ")}` : `to ${s.outputs[0]}`}). Nothing changed in Stream and nothing was deployed.`);
+              continue;
+            }
+            s.errorSince ??= now;
+            if (now - s.errorSince <= CREATE_RETRY_MS) {
+              s.retries = (s.retries ?? 0) + 1;
+              s.retryAt = now + 15e3;
+              if (s.retries === 1)
+                log(run, now, "info", `The reusable Route ${s.routeId} is in Worker Group ${s.group} but not committed yet (${pending.map((f) => f.split("/").pop()).join(", ")}). Waiting for it to be committed.`);
+              continue;
+            }
+            throw new SetupRefused(`The reusable Route ${s.routeId} is in Worker Group ${s.group}, but ${pending.map((f) => f.split("/").pop()).join(", ")} still ${pending.length === 1 ? "has" : "have"} uncommitted changes, so the app can't tell whether it is deployed and won't commit someone else's edits. Commit and deploy in Stream, then Retry.`);
+          }
+        }
+        if (!s.written) {
+          const conflicts = pendingConflicts(await deps.api.versionStatus(s.group), files);
+          if (conflicts.length)
+            throw new SetupRefused(`Worker Group ${s.group} has uncommitted changes in ${conflicts.map((f) => f.split("/").pop()).join(", ")}. The app commits only the files it changes, and would publish those changes too, so it stopped. Commit or undo them in Stream, then Retry.`);
+          s.written = true;
+          await deps.checkpoint?.(run);
+        }
+        if (enable) {
+          await deps.api.saveStreamInput(s.group, { ...input, disabled: false });
+          s.enabledSource = true;
+          log(run, deps.now(), "info", `Turned on the Cribl HTTP Source ${CRIBL_HTTP_ID} in Worker Group ${s.group}.`);
+        }
+        if (s.routerId)
+          await deps.api.putStreamOutput(s.group, buildRouter(s));
+        const table = await deps.api.routesTable(s.group);
+        await deps.api.saveRoutesTable(s.group, withRoute(table, buildRoute(s, run.config.name)));
+        const commit = await commitIfPending(deps, s.group, files, s.shared ? `Search Splitter: reusable route to ${s.outputs.join(", ")} (run ${run.id})` : `Search Splitter: route for run ${run.config.name} (${run.id})`);
+        s.commit = commit ?? s.commit;
+        if (s.commit)
+          await deps.api.deployGroup(s.group, s.commit);
+        s.deployedAt = deps.now();
+        log(run, s.deployedAt, "info", `${s.shared ? "Added the reusable" : "Added"} Route ${s.routeId} in Worker Group ${s.group} (passthru ${s.routerId ? `through Output Router ${s.routerId} to ${s.outputs.join(", ")}` : `to ${s.outputs[0]}`})${s.commit ? `, committed ${s.commit.slice(0, 7)} and deployed` : ""}.`);
+        if (!s.commit) {
+          log(run, deps.now(), "warn", `Worker Group ${s.group} had nothing left to commit for the Route (it was already committed, perhaps by hand). The app did not deploy; if that commit isn't deployed yet, deploy ${s.group} in Stream.`);
+          s.state = "ready";
+          delete s.error;
+          routingRetryDone(s);
+          continue;
+        }
+      }
+      const live = await deps.api.groupConfigVersion(s.group);
+      if (sameVersion(live, s.commit)) {
+        s.state = "ready";
+        delete s.error;
+        routingRetryDone(s);
+        log(run, deps.now(), "info", `Worker Group ${s.group} is running the new Route.`);
+      } else if (deps.now() - s.deployedAt > DEPLOY_WAIT_MS) {
+        s.state = "ready";
+        delete s.error;
+        routingRetryDone(s);
+        log(run, deps.now(), "warn", `Worker Group ${s.group} has not reported version ${s.commit.slice(0, 7)} after ${DEPLOY_WAIT_MS / 6e4} minutes (it reports ${live ?? "nothing"}). Starting anyway; events that arrive before its Workers update follow the group's other Routes.`);
+      }
+    } catch (e) {
+      if (!(e instanceof SetupRefused) && routingWait(run, s, now, e, "set up the Route"))
+        continue;
+      s.state = "failed";
+      s.error = e instanceof SetupRefused ? e.message : `Could not set up the Stream Route: ${permissionHint(errMessage(e)) ?? errMessage(e)}`;
+      setFinal(run, "failed", now);
+      log(run, now, "error", s.error);
+      return false;
+    }
+  }
+  return (run.streamSetup ?? []).every((s) => s.state === "ready");
+}
+var SetupRefused = class extends Error {
+};
+async function commitIfPending(deps, group, files, message) {
+  const status = await deps.api.versionStatus(group);
+  if (status && !pendingConflicts(status, files).length)
+    return void 0;
+  return deps.api.commitFiles(group, files, message);
+}
+async function cleanupStreamRouting(run, deps) {
+  for (const s of run.streamSetup ?? []) {
+    if (s.cleanup !== "pending" && s.cleanup !== "running")
+      continue;
+    const now = deps.now();
+    if ((s.retryAt ?? 0) > now)
+      continue;
+    const mode = s.cleanupMode ?? routingOf(run, s)?.cleanup ?? "remove";
+    if (s.shared) {
+      s.cleanup = "skipped";
+      if (s.state === "ready")
+        log(run, now, "info", `Kept the reusable Route ${s.routeId} in Worker Group ${s.group} for later runs. Remove it in Stream when no run needs it.`);
+      continue;
+    }
+    if (!s.written) {
+      s.cleanup = "skipped";
+      continue;
+    }
+    if (mode === "keep") {
+      s.cleanup = "skipped";
+      log(run, now, "info", `Kept Route ${s.routeId} in Worker Group ${s.group}, as chosen. Remove it in Stream when you no longer need it.`);
+      continue;
+    }
+    s.cleanup = "running";
+    try {
+      const files = configFiles(s.group, { router: !!s.routerId && mode === "remove" });
+      const conflicts = pendingConflicts(await deps.api.versionStatus(s.group), files);
+      const table = await deps.api.routesTable(s.group);
+      const present = hasRoute(table, s.routeId, false);
+      if (conflicts.length && present)
+        throw new SetupRefused(`Worker Group ${s.group} has uncommitted changes in ${conflicts.map((f) => f.split("/").pop()).join(", ")}, so the app did not commit its cleanup (it would publish those changes too). Commit or undo them in Stream, then choose Clean up now.`);
+      if (present)
+        await deps.api.saveRoutesTable(s.group, withoutRoute(table, s.routeId, mode));
+      if (s.routerId && mode === "remove")
+        await deps.api.deleteStreamOutput(s.group, s.routerId);
+      const commit = await commitIfPending(deps, s.group, files, `Search Splitter: ${mode === "remove" ? "remove" : "disable"} route for run ${run.config.name} (${run.id})`);
+      if (commit) {
+        await deps.api.deployGroup(s.group, commit);
+        s.cleanupCommit = commit;
+      }
+      s.cleanup = "completed";
+      s.written = mode === "disable";
+      delete s.error;
+      routingRetryDone(s);
+      log(run, deps.now(), "info", `${mode === "remove" ? "Removed" : "Disabled"} Route ${s.routeId}${s.routerId ? mode === "remove" ? ` and Output Router ${s.routerId}` : ` (Output Router ${s.routerId} kept, unused)` : ""} in Worker Group ${s.group}${commit ? `, committed ${commit.slice(0, 7)} and deployed` : ""}.`);
+    } catch (e) {
+      if (!(e instanceof SetupRefused) && routingWait(run, s, now, e, `${cleanupLabel(mode) === "removed" ? "remove" : "disable"} the Route`)) {
+        s.cleanup = "pending";
+        continue;
+      }
+      s.cleanup = "failed";
+      s.error = e instanceof SetupRefused ? e.message : `The run finished, but its Stream Route could not be cleaned up: ${errMessage(e)}. Choose Clean up now, or remove ${s.routeId} in Stream.`;
+      routingRetryDone(s);
+      log(run, now, "error", s.error);
+    }
+  }
+}
+function reactivateRouting(run) {
+  for (const s of run.streamSetup ?? []) {
+    if (s.state === "pending" && s.cleanup === "pending")
+      continue;
+    s.state = "pending";
+    s.cleanup = "pending";
+    delete s.deployedAt;
+    delete s.commit;
+    delete s.cleanupCommit;
+    delete s.error;
+    delete s.reused;
+    if (s.shared)
+      delete s.written;
+    routingRetryDone(s);
+  }
+}
+async function cleanupAndFinish(run, deps, now) {
+  const cache = run.cache;
+  const lake = run.config.lake;
+  if (lake.deleteAfterSend && cache.cleanup !== "completed") {
+    try {
+      await deps.api.deleteDataset(lake.lakeId, lake.datasetId);
+      cache.cleanup = "completed";
+      log(run, now, "info", `Deleted cache dataset ${lake.datasetId}.`);
+    } catch (e) {
+      cache.cleanup = "failed";
+      cache.error = `The data was delivered, but the cache dataset could not be deleted: ${errMessage(e)}`;
+      log(run, now, "error", cache.error);
+      cache.sendRequested = false;
+      setFinal(run, "completed_with_errors", now);
+      return;
+    }
+  } else if (!lake.deleteAfterSend) {
+    cache.cleanup = "skipped";
+  }
+  cache.sendRequested = false;
+  setFinal(run, cache.sendDropped ? "completed_with_errors" : "completed", now);
+}
+function failBatch(b, now, reason) {
+  b.status = "failed";
+  b.error = reason;
+  b.completedAt = now;
+  if (b.tryTag)
+    b.oldTags = [.../* @__PURE__ */ new Set([...b.oldTags ?? [], b.tryTag])];
+  delete b.jobId;
+}
+async function requestEngine(run, d, deps, now) {
+  const cache = run.cache;
+  const c = d.export.create;
+  const st = (cache.destEngines ??= {})[d.id] ??= {};
+  if (st.requestedAt !== void 0 || st.error)
+    return;
+  try {
+    const created = await deps.api.createEngine(c.engineId, c.newEngine.tierSize, `Created by Search Splitter for run "${run.config.name}".`);
+    st.requestedAt = now;
+    log(run, now, "info", created ? `Requested lakehouse engine ${c.engineId} (${c.newEngine.tierSize}) for ${describeDestination(d)}. It provisions while the chunks run; delivery to it waits until it is Ready.` : `Lakehouse engine ${c.engineId} already exists; ${describeDestination(d)} uses it.`);
+  } catch (e) {
+    if (isTransient(e))
+      return;
+    st.error = `Could not create lakehouse engine ${c.engineId}: ${permissionHint(errMessage(e)) ?? errMessage(e)}`;
+    log(run, now, "error", `${st.error} Delivery to ${describeDestination(d)} will fail; the other destinations are not affected.`);
+  }
+}
+async function requestDestinationEngines(run, deps) {
+  const now = deps.now();
+  for (const d of newEngineDestinations(run.config.lake?.destinations)) {
+    if (deps.canSpend && !deps.canSpend(1))
+      return;
+    await requestEngine(run, d, deps, now);
+  }
+}
+async function lakehouseEngineReady(run, d, deps, now) {
+  const cache = run.cache;
+  const c = d.export.create;
+  const engineId = c.engineId;
+  if (c.newEngine)
+    await requestEngine(run, d, deps, now);
+  const st = (cache.destEngines ??= {})[d.id] ??= {};
+  if (st.error)
+    throw new Error(st.error);
+  if (c.newEngine && st.requestedAt === void 0)
+    return false;
+  const engine = await deps.api.getEngine(engineId);
+  const status = engine?.status ?? (engine ? "ready" : "missing");
+  if (status !== st.status) {
+    if (st.status !== void 0 || status !== "ready")
+      log(run, now, "info", `Lakehouse engine ${engineId} for ${describeDestination(d)}: ${status}.`);
+    st.status = status;
+  }
+  if (!engine || ENGINE_DEAD.has(status) || engine.deleting) {
+    throw new Error(!engine ? `Lakehouse engine ${engineId} was not found.` : `Lakehouse engine ${engineId} is ${engine.deleting ? "being deleted" : status}.`);
+  }
+  if (status === "ready")
+    return true;
+  st.waitSince ??= now;
+  if (now - (st.requestedAt ?? st.waitSince) > ENGINE_READY_TIMEOUT_MS)
+    throw new Error(`Lakehouse engine ${engineId} was still ${status} after ${ENGINE_READY_TIMEOUT_MS / 6e4} minutes.`);
+  return false;
+}
+async function prepareDestination(run, d, deps, now) {
+  const cache = run.cache;
+  const x = d.export;
+  if (d.kind === "stream" || !x?.create || cache.destReady?.includes(d.id))
+    return true;
+  try {
+    let created;
+    if (d.kind === "search") {
+      if (!await lakehouseEngineReady(run, d, deps, now))
+        return false;
+      created = await deps.api.createSearchDataset(x.datasetId, x.create.engineId, x.create.retentionDays, `Created by Search Splitter for run "${run.config.name}".`);
+    } else {
+      const conflict = lakeNameConflict(x.datasetId, await deps.api.listDatasets(x.lakeId ?? "default"));
+      if (conflict)
+        throw new Error(conflict);
+      created = await deps.api.createDataset(x.lakeId ?? "default", x.datasetId, x.create.retentionDays, `Created by Search Splitter for run "${run.config.name}".`, x.create.searchVersion);
+    }
+    cache.destReady = [...cache.destReady ?? [], d.id];
+    log(run, now, "info", created ? `Created ${describeDestination(d)}.` : `${describeDestination(d)} already exists; delivering into it.`);
+    return true;
+  } catch (e) {
+    if (isTransient(e))
+      return false;
+    const reason = `Could not create ${describeDestination(d)}: ${permissionHint(errMessage(e)) ?? errMessage(e)}`;
+    for (const b of cache.deliveries ?? [])
+      if (b.dest === d.id && b.status === "pending")
+        failBatch(b, now, reason);
+    log(run, now, "error", reason);
+    return false;
+  }
+}
+async function deliverAll(run, deps) {
+  const cache = run.cache;
+  const lake = run.config.lake;
+  const dests = lake.destinations;
+  const byId = new Map(dests.map((d) => [d.id, d]));
+  const now = deps.now();
+  if (!cache.deliveries) {
+    cache.deliveries = planDeliveries(leafChunks(run.chunks), dests);
+    const batches = cache.deliveries.length / dests.length;
+    log(run, now, "info", `Delivering the cache to ${dests.map(describeDestination).join(", ")}: ${batches} ${batches === 1 ? "batch" : "batches"} each, ${run.config.concurrency} ${run.config.concurrency === 1 ? "search" : "searches"} at a time. The source is not read again.`);
+  }
+  if (cache.send !== "running") {
+    let again = 0;
+    for (const b of cache.deliveries) {
+      if (b.status !== "failed")
+        continue;
+      b.status = "pending";
+      delete b.error;
+      delete b.completedAt;
+      again++;
+    }
+    if (again)
+      log(run, now, "info", `Delivering ${again} failed ${again === 1 ? "batch" : "batches"} again.`);
+    cache.send = "running";
+    delete cache.error;
+  }
+  for (const b of cache.deliveries) {
+    if (b.status !== "running")
+      continue;
+    if (!b.jobId) {
+      if (now - (b.startedAt ?? now) > LAUNCH_GRACE_MS)
+        failBatch(b, now, "The engine stopped while starting this batch, so it may or may not have run.");
+      continue;
+    }
+    if (deps.canSpend && !deps.canSpend(2))
+      break;
+    let status;
+    try {
+      status = await deps.api.jobStatus(b.jobId);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404)
+        failBatch(b, now, "The delivery search no longer exists.");
+      continue;
+    }
+    b.jobStatus = status;
+    if (!isTerminalJobStatus(status))
+      continue;
+    const d = byId.get(b.dest);
+    if (status !== "completed") {
+      const reason = await deps.api.jobFailureReason(b.jobId) ?? `The delivery search ${status}.`;
+      failBatch(b, now, permissionHint(reason) ?? reason);
+      log(run, now, "warn", `Batch ${b.n} to ${describeDestination(d)} failed: ${b.error}`);
+      continue;
+    }
+    const m = d.kind === "stream" ? await deps.api.sendMetrics(b.jobId) : await deps.api.exportStats(b.jobId);
+    b.events = m?.sent;
+    b.dropped = m?.dropped;
+    b.status = "completed";
+    b.completedAt = now;
+  }
+  let running = cache.deliveries.filter((b) => b.status === "running").length;
+  const limit = Math.max(1, Math.min(run.config.concurrency, run.throttle?.limit ?? Infinity));
+  const checked = /* @__PURE__ */ new Map();
+  for (const b of cache.deliveries) {
+    if (running >= limit)
+      break;
+    if (b.status !== "pending")
+      continue;
+    const d = byId.get(b.dest);
+    if (!d) {
+      failBatch(b, now, `Destination ${b.dest} is no longer in the run.`);
+      continue;
+    }
+    if (!checked.has(d.id))
+      checked.set(d.id, await prepareDestination(run, d, deps, now));
+    if (!checked.get(d.id) || b.status !== "pending")
+      continue;
+    if (deps.canSpend && !deps.canSpend(2))
+      break;
+    b.status = "running";
+    b.tries++;
+    b.startedAt = now;
+    delete b.jobId;
+    delete b.events;
+    delete b.dropped;
+    b.tryTag = d.kind !== "stream" && d.export?.tag ? deliveryTag(run.id, b, b.tries) : void 0;
+    if (deps.checkpoint)
+      await deps.checkpoint(run);
+    try {
+      b.jobId = await deps.api.createJob(deliveryQuery(lake.datasetId, run.id, b, d, run.config.maxResults, b.tryTag), b.earliest, b.latest);
+      b.jobStatus = "new";
+      running++;
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+        b.status = "pending";
+        break;
+      }
+      delete b.tryTag;
+      failBatch(b, now, permissionHint(errMessage(e)) ?? errMessage(e));
+      log(run, now, "warn", `Batch ${b.n} to ${describeDestination(d)} could not start: ${b.error}`);
+    }
+  }
+  if (cache.deliveries.some((b) => b.status === "pending" || b.status === "running"))
+    return;
+  const progress = deliveryProgress(dests, cache.deliveries);
+  cache.sendEvents = progress.reduce((n, p) => n + p.events, 0);
+  cache.sendDropped = progress.reduce((n, p) => n + p.dropped, 0);
+  for (const p of progress) {
+    log(
+      run,
+      now,
+      p.failed || p.dropped ? "warn" : "info",
+      `${describeDestination(p.dest)}: ${p.completed} of ${p.total} ${p.total === 1 ? "batch" : "batches"} delivered, ${p.events.toLocaleString()} events${p.dropped ? `, ${p.dropped.toLocaleString()} dropped` : ""}${p.failed ? `, ${p.failed} failed` : ""}.`
+    );
+  }
+  const failed = progress.filter((p) => p.failed);
+  if (failed.length) {
+    cache.send = "failed";
+    cache.sendRequested = false;
+    cache.error = `${failed.map((p) => `${describeDestination(p.dest)}: ${p.failed} ${p.failed === 1 ? "batch" : "batches"} failed (${p.errors[0] ?? "unknown error"})`).join("; ")}. A failed batch may have delivered some of its events. Deliver again reruns only the failed batches; the cache is kept until every destination has its data.`;
+    log(run, now, "error", cache.error);
+    setFinal(run, "completed_with_errors", now);
+    return;
+  }
+  cache.send = "completed";
+  await cleanupAndFinish(run, deps, now);
+}
+function sendFailed(run, now, reason) {
+  const cache = run.cache;
+  cache.send = "failed";
+  cache.sendRequested = false;
+  cache.error = `${reason} Some events may already have been delivered, so check the destination before sending again.`;
+  setFinal(run, "completed_with_errors", now);
+  log(run, now, "error", cache.error);
+}
+var TERMINAL = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+var THROTTLE_RECOVER_MS = 2 * 6e4;
+var ADAPT_SHARE = 0.8;
+function adaptChunks(run, now) {
+  const leaves = leafChunks(run.chunks);
+  const done = leaves.filter((c) => c.status === "completed" && c.eventCount !== void 0 && c.startedAt && c.completedAt);
+  if (done.length < 2)
+    return 0;
+  const seconds = done.reduce((a, c) => a + (c.latest - c.earliest), 0);
+  const peakRate = Math.max(...done.map((c) => c.eventCount / Math.max(1, c.latest - c.earliest)));
+  const avgRate = done.reduce((a, c) => a + c.eventCount, 0) / Math.max(1, seconds);
+  const rate = Math.max(avgRate, peakRate * 0.75);
+  const msPerSec = Math.max(...done.map((c) => (c.completedAt - c.startedAt) / Math.max(1, c.latest - c.earliest)));
+  const rows = rowLimitApplies(run.config) && run.config.rowLimit > 0 ? run.config.rowLimit : Infinity;
+  const timeoutMs = run.config.jobTimeoutMinutes * 6e4;
+  let split = 0;
+  for (const c of [...leaves]) {
+    if (!isUnstarted(c) || split >= 50)
+      continue;
+    const width = c.latest - c.earliest;
+    const tooMany = rate * width > rows * ADAPT_SHARE || !!run.config.targetEvents && rate * width > run.config.targetEvents * 1.5;
+    const tooSlow = msPerSec * width > timeoutMs * 0.5;
+    if (!tooMany && !tooSlow)
+      continue;
+    const halves = splitChunk(c, run.config.minChunkSeconds);
+    if (!halves)
+      continue;
+    c.status = "split";
+    run.chunks.splice(run.chunks.indexOf(c) + 1, 0, ...halves);
+    split++;
+  }
+  if (split)
+    log(run, now, "info", `Adaptive chunk sizing: halved ${split} unstarted ${split === 1 ? "chunk" : "chunks"}, because finished chunks show ${run.config.chunkLabel} chunks come close to the row limit or the chunk timeout${run.config.targetEvents ? `, or hold well over the ${run.config.targetEvents.toLocaleString()} events per chunk you chose` : ""}.`);
+  return split;
+}
+function shouldAlert(run) {
+  if (!run.config.alert)
+    return false;
+  return run.config.alert.on === "always" || run.status === "failed" || run.status === "completed_with_errors";
+}
+async function raiseAlert(run, deps) {
+  const now = deps.now();
+  if (!shouldAlert(run)) {
+    run.alerted = { at: now };
+    return;
+  }
+  const notify = run.config.alert.notify ?? [];
+  const target = run.config.alert.send;
+  if (!target && !notify.length) {
+    run.alerted = { at: now };
+    log(run, now, run.status === "completed" ? "info" : "warn", `Alert: the run finished ${run.status.replaceAll("_", " ")}. Shown on the Runs page.`);
+    return;
+  }
+  if (notify.length)
+    await notifyTargets(run, notify, deps, now);
+  if (!target)
+    return;
+  try {
+    await deps.api.createJob(alertQuery(run, target), Math.floor(now / 1e3) - 60, Math.floor(now / 1e3));
+    run.alerted = { ...run.alerted, at: now, sent: true };
+    log(run, now, "info", `Alert sent to ${target.url ? "the custom URL" : `Stream group ${target.group}`}.`);
+  } catch (e) {
+    run.alerted = { ...run.alerted, at: now, error: errMessage(e) };
+    log(run, now, "warn", `Could not send the alert: ${errMessage(e)}. It is still shown on the Runs page.`);
+  }
+}
+async function ensureAlertSearch(t, deps) {
+  const id = alertSavedSearchId(t);
+  const existing = await deps.api.getSavedSearch(id);
+  if (!existing)
+    await deps.api.createSavedSearch(alertSavedSearch(t));
+  const items = existing?.schedule?.notifications?.items ?? [];
+  if (!items.some((n) => n.id === alertNotificationId(t)))
+    await deps.api.createSavedSearchNotification(id, alertNotification(t));
+}
+async function notifyTargets(run, targets, deps, now) {
+  const ready = [];
+  const problems = [];
+  try {
+    await deps.api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
+  } catch (e) {
+    run.alerted = { at: now, error: errMessage(e) };
+    log(run, now, "warn", `Could not create the alerts dataset ${ALERTS_DATASET}: ${errMessage(e)}${notifyHint(e)}. The alert is still shown on the Runs page.`);
+    return;
+  }
+  for (const t of targets) {
+    try {
+      await ensureAlertSearch(t, deps);
+      ready.push(t);
+    } catch (e) {
+      problems.push(`${describeTarget(t)}: ${errMessage(e)}${notifyHint(e)}`);
+    }
+  }
+  if (ready.length) {
+    try {
+      const nowSec = Math.floor(now / 1e3);
+      await deps.api.createJob(notifyEventQuery(run, ready, nowSec), nowSec - 60, nowSec);
+    } catch (e) {
+      problems.push(`writing the alert event: ${errMessage(e)}`);
+      ready.length = 0;
+    }
+  }
+  run.alerted = { at: now, notified: ready.map((t) => t.id), ...problems.length ? { error: problems.join("; ") } : {} };
+  if (ready.length)
+    log(run, now, "info", `Alert queued for ${ready.map(describeTarget).join(", ")}. Cribl notifies ${ready.length === 1 ? "it" : "them"} ${ALERT_DELAY_TEXT}, from the saved ${ready.length === 1 ? "search" : "searches"} ${ready.map(alertSavedSearchId).join(", ")}.`);
+  if (problems.length)
+    log(run, now, "warn", `Could not alert ${problems.join("; ")}. The alert is still shown on the Runs page.`);
+}
+function notifyHint(e) {
+  return e instanceof ApiError && e.status === 403 ? " (the app needs the saved-search and notification grants in config/policies.yml, and notification targets need a license that includes them)" : "";
+}
+
+// shared/driver.ts
+var HEARTBEAT_MS = 6e4;
+async function driveRun(runId, opts) {
+  const now = opts.now ?? Date.now;
+  const loaded = await opts.store.getRun(runId);
+  if (!loaded) {
+    await opts.store.kv.delete(`active/${opts.engine}/${runId}`);
+    return void 0;
+  }
+  if (loaded.engine !== opts.engine)
+    return loaded;
+  const wasActive = needsEngine(loaded);
+  const deps = {
+    api: opts.api,
+    now,
+    engine: opts.engine,
+    canSpend: opts.canSpend,
+    checkpoint: (r) => opts.store.kv.put(`runs/doc/${r.id}`, r)
+  };
+  let run = loaded;
+  const { commands, keys } = await opts.store.peekCommands(runId);
+  if (loaded.after && loaded.status === "running" && !loaded.chunks.some((c) => c.attempts > 0)) {
+    let prev;
+    try {
+      prev = await opts.store.getRun(loaded.after);
+    } catch {
+      return loaded;
+    }
+    if (prev && needsEngine(prev) && !commands.some((c) => c.type === "stop")) {
+      for (const cmd of commands)
+        run = await applyCommand(run, cmd, deps);
+      let dirty = commands.length > 0;
+      if (!run.log.some((l) => l.message.startsWith("Waiting for"))) {
+        run = { ...run, log: [...run.log, { at: now(), level: "info", message: `Waiting for "${prev.config.name}" to finish before starting.` }], updatedAt: now() };
+        dirty = true;
+      }
+      if (dirty)
+        await opts.store.saveRun(run, { wasActive });
+      await opts.store.ackCommands(keys);
+      return run;
+    }
+  }
+  for (const cmd of commands)
+    run = await applyCommand(run, cmd, deps);
+  const { run: next, changed } = await stepRun(run, deps);
+  const heartbeatDue = now() - (loaded.heartbeat?.at ?? 0) >= HEARTBEAT_MS;
+  if (changed || commands.length) {
+    await opts.store.saveRun(next, { wasActive, engineChanged: next.engine !== loaded.engine });
+  } else if (!needsEngine(next)) {
+    await opts.store.kv.delete(`active/${opts.engine}/${next.id}`);
+  } else if (heartbeatDue) {
+    await opts.store.kv.put(`runs/doc/${next.id}`, next);
+  }
+  await opts.store.ackCommands(keys);
+  return next;
+}
+
+// shared/scheduler.ts
+async function fireDueSchedules(store, opts) {
+  const out = { started: [], errors: [] };
+  const due = await store.dueSchedules(Math.floor(opts.now / 1e3));
+  for (const d of due) {
+    if (!opts.canSpend())
+      break;
+    const lease = `schedule-${d.id}`;
+    if (!await store.acquireLease(lease, opts.holder, opts.leaseMs, opts.now))
+      continue;
+    try {
+      const s = await store.getSchedule(d.id);
+      if (!s || !s.enabled || s.nextAt !== d.at) {
+        if (s)
+          await store.ensureScheduleMarker(s);
+        await store.kv.delete(d.key);
+        continue;
+      }
+      const prev = { nextAt: s.nextAt, enabled: s.enabled };
+      const next = { ...s, updatedAt: opts.now };
+      const problems = validateSchedule({ ...s, mode: s.mode, startAt: d.at }, await store.settings(), -Infinity).filter((e) => !/in the past/.test(e));
+      if (problems.length) {
+        next.enabled = false;
+        next.lastError = `Not started at ${new Date(d.at * 1e3).toISOString()}: ${problems.join(" ")} The schedule was turned off.`;
+        await store.saveSchedule(next, prev);
+        out.errors.push(`${s.id}: ${problems.join(" ")}`);
+        continue;
+      }
+      const run = runFor(s, d.at);
+      const existing = await store.getRun(run.id);
+      if (!existing)
+        await store.saveRun(run);
+      else if (needsEngine(existing))
+        await store.kv.put(`active/${existing.engine}/${existing.id}`, existing.updatedAt);
+      next.lastAt = d.at;
+      next.lastRunId = run.id;
+      next.lastError = void 0;
+      next.runIds = [run.id, ...s.runIds.filter((r) => r !== run.id)].slice(0, 50);
+      next.nextAt = nextAfter(s, d.at);
+      if (next.nextAt === void 0)
+        next.enabled = false;
+      await store.saveSchedule(next, prev);
+      out.started.push(run.id);
+    } catch (e) {
+      out.errors.push(`${d.id}: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      await store.releaseLease(lease, opts.holder).catch(() => void 0);
+    }
+  }
+  return out;
+}
+
+// backend/env.ts
+var API_BASE = "/api/v1";
+var CALL_BUDGET_PER_TICK = 25;
+var TICK_WORK_MS = 5e4;
+var LEASE_TTL_MS = 9e4;
+var APP_ID = "search-splitter";
+var ENGINE_VERSION = 2;
+
+// backend/engine.ts
+var json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+var sleep = (ms2) => new Promise((r) => setTimeout(r, ms2));
+async function onRequest(request, context) {
+  if (request.method === "GET") {
+    return json({ ok: true, app: APP_ID, engineVersion: ENGINE_VERSION, now: Date.now() });
+  }
+  const started = Date.now();
+  const budget = new CallBudget(CALL_BUDGET_PER_TICK);
+  const api = new CriblApi((u, i) => fetch(u, i), API_BASE, budget);
+  const store = new RunStore(new KvStore((u, i) => fetch(u, i), API_BASE, budget));
+  const holder = context.invocationId ?? `tick-${started}-${Math.random().toString(36).slice(2, 8)}`;
+  const fired = await fireDueSchedules(store, { now: started, holder, leaseMs: LEASE_TTL_MS, canSpend: () => budget.remaining >= 16 }).catch((e) => ({
+    started: [],
+    errors: [`schedules: ${e instanceof Error ? e.message : String(e)}`]
+  }));
+  if (fired.started.length || fired.errors.length)
+    console.info("schedules", fired);
+  if (!(await store.activeRunIds("backend")).length)
+    return json({ ok: true, idle: true, scheduled: fired.started, calls: budget.used });
+  if (!await store.acquireLease("backend", holder, LEASE_TTL_MS)) {
+    return json({ ok: true, skipped: "another tick is running" }, 202);
+  }
+  let passes = 0;
+  let driven = 0;
+  const errors = [];
+  try {
+    const settings = await store.settings();
+    const pollMs = Math.max(5, settings.backendPollSeconds) * 1e3;
+    for (; ; ) {
+      const ids = await store.activeRunIds("backend");
+      if (!ids.length)
+        break;
+      passes++;
+      const offset = (Math.floor(started / 6e4) + passes) % ids.length;
+      for (const id of [...ids.slice(offset), ...ids.slice(0, offset)]) {
+        if (budget.remaining < 6)
+          break;
+        try {
+          await driveRun(id, { api, store, engine: "backend", canSpend: (n) => budget.remaining - n >= 4 });
+          driven++;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          errors.push(`${id}: ${msg}`);
+          console.error("engine pass failed", { runId: id, error: msg });
+        }
+      }
+      if (budget.remaining < 10 || Date.now() + pollMs > started + TICK_WORK_MS)
+        break;
+      await sleep(pollMs);
+    }
+  } finally {
+    await store.releaseLease("backend", holder).catch(() => void 0);
+  }
+  console.info("tick complete", { passes, driven, calls: budget.used, ms: Date.now() - started });
+  return json({ ok: errors.length === 0 && !fired.errors.length, passes, driven, scheduled: fired.started, calls: budget.used, errors: [...fired.errors, ...errors] });
+}
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  onRequest
+});
+//# sourceMappingURL=engine.js.map
