@@ -485,6 +485,19 @@ var CriblApi = class {
       return toError(res);
     return (await res.json())?.items?.[0];
   }
+  /** The group's files that changed since a commit (`/version/files?commit=`); undefined when the
+   * Leader doesn't offer it. Used to find committed changes that a deploy would make live too. */
+  async filesChangedSince(group, commit) {
+    const res = await this.call(this.gp(group, `/version/files?commit=${encodeURIComponent(commit)}`));
+    if (res.status === 404 || res.status === 501)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    const first = body?.items?.[0];
+    const list = Array.isArray(first?.items) ? first.items : Array.isArray(body?.items) ? body.items : [];
+    return list.map((x) => typeof x === "string" ? x : x?.name).filter((x) => !!x);
+  }
   /** Commits only the given files in the group (effective config). Returns the commit id, or
    * undefined when there was nothing to commit. */
   async commitFiles(group, files, message) {
@@ -916,6 +929,9 @@ var MARKER_FIELD = "sc_route";
 function markerFor(runId, key) {
   return `${runId}_${key}`;
 }
+function lakeOutputId(datasetId) {
+  return `search_splitter_lake_${datasetId.replace(/[^A-Za-z0-9_]/g, "_")}`.slice(0, 120);
+}
 function shortHash(text) {
   let h = 2166136261;
   for (let i = 0; i < text.length; i++) {
@@ -1008,6 +1024,16 @@ function validateSendTarget(target) {
       return "A Stream Destination is listed twice.";
     if (r.outputs.some((o) => !/^[A-Za-z0-9_.:-]+$/.test(o)))
       return "A Stream Destination id contains invalid characters.";
+    for (const l of r.lakeOutputs ?? []) {
+      if (!DATASET_ID.test(l.datasetId))
+        return `"${l.datasetId}" is not a valid Lake dataset name (letters, digits, _ and -).`;
+      if (!r.outputs.includes(lakeOutputId(l.datasetId)))
+        return `The Lake Destination for ${l.datasetId} is missing from the Destinations.`;
+      if (l.create && !(l.create.retentionDays >= 1 && l.create.retentionDays <= 3650))
+        return `Retention for the new Lake dataset ${l.datasetId} must be 1 to 3650 days.`;
+    }
+    if (new Set((r.lakeOutputs ?? []).map((l) => l.datasetId)).size !== (r.lakeOutputs ?? []).length)
+      return "The same Lake dataset is listed twice.";
     if (!["remove", "disable", "keep"].includes(r.cleanup))
       return "Choose what happens to the Route when the run ends.";
   }
@@ -1136,7 +1162,11 @@ var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+da
 // shared/streamRouting.ts
 var CRIBL_HTTP_ID = "in_cribl_http";
 var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
+function touchesOutputs(s) {
+  return !!s.routerId || !!s.lakeOutputs?.length;
+}
 var ROUTE_PREFIX = "search_splitter_";
+var LAKE_OUTPUT_PREFIX = `${ROUTE_PREFIX}lake_`;
 var DEPLOY_WAIT_MS = 3 * 6e4;
 function checkCriblHttp(input) {
   if (!input)
@@ -1150,7 +1180,7 @@ function checkCriblHttp(input) {
   return { state: "ok", port, text: `Cribl HTTP Source ${CRIBL_HTTP_ID} is on${at} and sends to Routes.` };
 }
 function pickableOutputs(outputs) {
-  return outputs.filter((o) => typeof o.id === "string" && o.type !== "default" && o.type !== "router" && !String(o.id).startsWith(ROUTE_PREFIX)).map((o) => ({ id: String(o.id), type: String(o.type ?? "") })).sort((a, b) => a.id.localeCompare(b.id));
+  return outputs.filter((o) => typeof o.id === "string" && o.type !== "default" && o.type !== "router" && (!String(o.id).startsWith(ROUTE_PREFIX) || String(o.id).startsWith(LAKE_OUTPUT_PREFIX))).map((o) => ({ id: String(o.id), type: String(o.type ?? "") })).sort((a, b) => a.id.localeCompare(b.id));
 }
 var safe = (s) => s.replace(/[^A-Za-z0-9_]/g, "_");
 function routedTargets(config) {
@@ -1180,6 +1210,7 @@ function plannedSetups(runId, config) {
       routerId: outputs.length > 1 ? id : void 0,
       outputs,
       ...shared ? { shared: true } : {},
+      ...r.lakeOutputs?.length ? { lakeOutputs: r.lakeOutputs.map((l) => ({ ...l })) } : {},
       state: "pending",
       cleanup: "pending"
     };
@@ -1189,19 +1220,48 @@ function configFiles(group, opts) {
   const dir = `groups/${group}/local/cribl`;
   return [`${dir}/routes.yml`, ...opts.router ? [`${dir}/outputs.yml`] : [], ...opts.input ? [`${dir}/inputs.yml`] : []];
 }
-function routingSummary(setups, enableSource) {
+function statusPaths(st) {
+  const renamed = (st.renamed ?? []).flatMap((r) => typeof r === "string" ? [r] : [r.from, r.to].filter((x) => !!x));
+  return [...st.modified ?? [], ...st.created ?? [], ...st.deleted ?? [], ...st.not_added ?? [], ...st.staged ?? [], ...st.conflicted ?? [], ...renamed];
+}
+function uncommittedPaths(st) {
+  return new Set(st ? statusPaths(st) : []);
+}
+function undeployedChanges(group, changedSinceDeployed, st) {
+  if (!changedSinceDeployed)
+    return [];
+  const pending = uncommittedPaths(st);
+  const dir = `groups/${group}/`;
+  return [...new Set(changedSinceDeployed)].filter((f) => f.startsWith(dir) && !pending.has(f)).sort();
+}
+async function readPreflight(api, group) {
+  const [status, deployed] = await Promise.all([api.versionStatus(group), api.groupConfigVersion(group)]);
+  const changed = deployed ? await api.filesChangedSince(group, deployed).catch(() => void 0) : void 0;
+  const dir = `groups/${group}/`;
+  return { uncommitted: [...uncommittedPaths(status)].filter((f) => f.startsWith(dir)).sort(), undeployed: undeployedChanges(group, changed, status), deployed };
+}
+function routingSummary(setups, routingFor) {
   return setups.flatMap((s) => {
+    const r = routingFor(s);
+    const enable = !!r?.enableSource;
+    const files = configFiles(s.group, { router: touchesOutputs(s), input: enable }).map((f) => f.split("/").pop()).join(", ");
+    const manual = r?.deploy === "manual";
+    const lake = (s.lakeOutputs ?? []).map((l) => `${l.create ? `create Lake dataset ${l.datasetId} (${l.create.retentionDays} days retention, if it doesn't exist) and ` : ""}add Cribl Lake Destination ${lakeOutputId(l.datasetId)} writing to ${l.datasetId}, if it isn't there yet; it stays after the run`);
+    const lakeLines = lake.map((l) => `Worker Group ${s.group}: ${l}.`);
+    const how = manual ? `does not commit or deploy: you commit ${files} and deploy ${s.group} in Stream, and the run waits until ${s.group} runs that version` : r?.deployOthers ? `commits only ${files} and deploys the group (other committed, undeployed changes in ${s.group} go live too, as you chose)` : `commits only ${files} and deploys the group. If ${s.group} has other people's committed changes that aren't deployed yet, it commits only its own files and waits for someone to deploy in Stream instead`;
     if (s.shared) {
       return [
-        `Worker Group ${s.group}: use the reusable Route ${s.routeId} (passthru, only events marked ${MARKER_FIELD}=${s.marker}) ${s.routerId ? `through Output Router ${s.routerId} to ${s.outputs.join(", ")}` : `to Destination ${s.outputs[0]}`}. If it is already in place, nothing in Stream changes and nothing is deployed. If it is missing or was changed, the run adds it at the top of the Routing table${enableSource(s) ? ", turns on the Cribl HTTP Source if it is off," : ","} commits only ${configFiles(s.group, { router: !!s.routerId, input: enableSource(s) }).map((f) => f.split("/").pop()).join(", ")} and deploys the group (earlier undeployed commits go live too). The Route stays for later runs.`
+        ...lakeLines,
+        `Worker Group ${s.group}: use the reusable Route ${s.routeId} (passthru, only events marked ${MARKER_FIELD}=${s.marker}) ${s.routerId ? `through Output Router ${s.routerId} to ${s.outputs.join(", ")}` : `to Destination ${s.outputs[0]}`}. If it is already in place, nothing in Stream changes and nothing is deployed. If it is missing or was changed, the run adds it at the top of the Routing table${enable ? ", turns on the Cribl HTTP Source if it is off," : ""} and ${how}. The Route stays for later runs.`
       ];
     }
     const lines = [
       `Worker Group ${s.group}: add Route ${s.routeId} at the top of the Routing table (passthru, only this run's events) ${s.routerId ? `to a new Output Router ${s.routerId} that copies them to ${s.outputs.join(", ")}` : `to Destination ${s.outputs[0]}`}.`
     ];
-    if (enableSource(s))
+    lines.push(...lakeLines);
+    if (enable)
       lines.push(`Worker Group ${s.group}: turn on the Cribl HTTP Source ${CRIBL_HTTP_ID} if it is off.`);
-    lines.push(`Worker Group ${s.group}: commit only ${configFiles(s.group, { router: !!s.routerId, input: enableSource(s) }).map((f) => f.split("/").pop()).join(", ")} and deploy the group, so the change goes live on its Workers. Earlier commits to this group that were never deployed go live too.`);
+    lines.push(`Worker Group ${s.group}: the app ${how}.`);
     return lines;
   });
 }
@@ -2518,6 +2578,10 @@ function reactivateRouting(run) {
     delete s.cleanupCommit;
     delete s.error;
     delete s.reused;
+    delete s.awaiting;
+    delete s.baseVersion;
+    delete s.othersUndeployed;
+    delete s.cleanupUncommitted;
     if (s.shared)
       delete s.written;
     routingRetryDone(s);
@@ -3279,10 +3343,21 @@ function fmtSpan(sec) {
 // shared/agent/spec.ts
 var SPEC_DELIVERIES = ["search", "direct", "lake", "export-lake", "export-search"];
 function routingFromSpec(r) {
-  if (r.routeTo?.length) {
-    const out = { mode: "route", outputs: r.routeTo.map(String), cleanup: r.routeCleanup ?? "remove", enableSource: r.enableSource || void 0 };
+  const lake = (r.routeToLake ?? []).filter((l) => l && typeof l.dataset === "string" && l.dataset.trim());
+  if (r.routeTo?.length || lake.length) {
+    const lakeOutputs = lake.map((l) => ({
+      datasetId: l.dataset.trim(),
+      ...l.createDataset ? { create: { retentionDays: l.retentionDays ?? 30, ...l.lakeVersion ? { searchVersion: l.lakeVersion } : {} } } : {}
+    }));
+    const out = { mode: "route", outputs: [...(r.routeTo ?? []).map(String), ...lakeOutputs.map((l) => lakeOutputId(l.datasetId))], cleanup: r.routeCleanup ?? "remove", enableSource: r.enableSource || void 0 };
+    if (lakeOutputs.length)
+      out.lakeOutputs = lakeOutputs;
     if (r.routeReuse)
       out.reuse = true;
+    if (r.routeDeploy === "manual")
+      out.deploy = "manual";
+    if (r.deployOthers)
+      out.deployOthers = true;
     return out;
   }
   if (r.manualRouting)
@@ -3499,6 +3574,9 @@ var SPEC_SCHEMA = {
     routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
     enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
     routeReuse: { type: "boolean", description: "routeTo: use one reusable Route per Worker Group and Destination set, kept between runs, so later runs start without a Stream deploy. routeCleanup does not apply." },
+    routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination search_splitter_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
+    routeDeploy: { type: "string", enum: ["auto", "manual"], description: "routeTo: auto (default) = the app commits only its files and deploys; manual = the app adds the Route and the run waits until the user commits and deploys in Stream (for change-controlled groups)." },
+    deployOthers: { type: "boolean", description: "routeTo + auto: also deploy when the group has other people's committed, undeployed changes (they go live too). Default false: the app commits and waits for a deploy in Stream. Only with the user's agreement." },
     manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
     destinations: {
       type: "array",
@@ -3515,6 +3593,9 @@ var SPEC_SCHEMA = {
           routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
           enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
           routeReuse: { type: "boolean", description: "routeTo: use one reusable Route per Worker Group and Destination set, kept between runs, so later runs start without a Stream deploy. routeCleanup does not apply." },
+          routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination search_splitter_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
+          routeDeploy: { type: "string", enum: ["auto", "manual"], description: "routeTo: auto (default) = the app commits only its files and deploys; manual = the app adds the Route and the run waits until the user commits and deploys in Stream (for change-controlled groups)." },
+          deployOthers: { type: "boolean", description: "routeTo + auto: also deploy when the group has other people's committed, undeployed changes (they go live too). Default false: the app commits and waits for a deploy in Stream. Only with the user's agreement." },
           manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
           dataset: { type: "string", description: "lake/search: dataset id." },
           createDataset: { type: "boolean", description: "Create the dataset if missing. search: also give engine (an existing lakehouse engine id, list_lakehouse_engines) or a new engine id with newEngineSize; a new engine is requested when the run starts and provisions while the chunks run." },
@@ -4005,13 +4086,24 @@ var AGENT_TOOLS = [
   {
     name: "list_stream_destinations",
     title: "Check a Worker Group for routing",
-    description: "For one Worker Group: whether its Cribl HTTP Source (in_cribl_http, where send delivers) is on and sends to Routes, and the Destinations a run can route to with routeTo.",
+    description: "For one Worker Group: whether its Cribl HTTP Source (in_cribl_http, where send delivers) is on and sends to Routes, the Destinations a run can route to with routeTo, and a pre-flight of its config: uncommitted files, and committed but undeployed changes that a deploy would make live too.",
     readOnly: true,
     inputSchema: { type: "object", required: ["group"], properties: { group: { type: "string", description: "Worker Group id (list_worker_groups)." } } },
     async run(ctx, args) {
       const group = str(args.group) ?? "default";
-      const [input, outputs] = await Promise.all([ctx.api.streamInput(group, CRIBL_HTTP_ID), ctx.api.streamOutputs(group)]);
-      return ok({ group, criblHttpSource: checkCriblHttp(input), destinations: pickableOutputs(outputs) });
+      const [input, outputs, preflight] = await Promise.all([
+        ctx.api.streamInput(group, CRIBL_HTTP_ID),
+        ctx.api.streamOutputs(group),
+        readPreflight(ctx.api, group).catch((e) => ({ error: e instanceof Error ? e.message : String(e) }))
+      ]);
+      return ok({
+        group,
+        criblHttpSource: checkCriblHttp(input),
+        destinations: pickableOutputs(outputs),
+        // uncommitted: files with someone's uncommitted edits (an auto commit of routes.yml/outputs.yml stops if they are listed).
+        // undeployed: committed changes a deploy would make live too (auto mode then waits for a deploy in Stream unless deployOthers).
+        preflight
+      });
     }
   },
   {
@@ -4124,7 +4216,7 @@ var AGENT_TOOLS = [
         ...costLine(p) ? [`Expected: ${costLine(p)}.`] : [],
         ...p.approval.length ? [`Needs approval: ${p.approval.join(" ")}`] : [],
         ...p.overlaps.length ? [`Delivers again a range ${p.overlaps.length} earlier run(s) already delivered.`] : [],
-        ...routingSummary(plannedSetups("<run>", c), (x) => !!routedTargets(c).find((t2) => t2.key === x.key)?.send.routing?.enableSource),
+        ...routingSummary(plannedSetups("<run>", c), (x) => routedTargets(c).find((t2) => t2.key === x.key)?.send.routing),
         ...p.advice && p.advice.peak > p.advice.capacity && (!p.parts || mode === "parallel") && !start ? [`Note: ${p.advice.lines[p.advice.lines.length - 1]}`] : []
       ];
       if (!confirm)
