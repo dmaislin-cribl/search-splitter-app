@@ -660,16 +660,6 @@ var CriblApi = class {
       return toError(res);
     return true;
   }
-  /** Replaces a saved search's notification (PATCH /search/saved/:id/notifications/:notificationId). */
-  async updateSavedSearchNotification(savedId, notificationId, body) {
-    const res = await this.call(`/m/${SEARCH_GROUP}/search/saved/${encodeURIComponent(savedId)}/notifications/${encodeURIComponent(notificationId)}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    if (!res.ok)
-      return toError(res);
-  }
   /**
    * Sends Cribl's test message through a notification target, like Test Target in Cribl
    * (POST /notification-targets/:id/test). For email targets Cribl sends right away and answers
@@ -973,6 +963,7 @@ function filePaths(nodes, prefix = "") {
 
 // shared/alertCleanup.ts
 var ALERT_MARK_PREFIX = "alertsearch/";
+var ALERT_FOREIGN_PREFIX = "alertforeign/";
 var ALERT_IDLE_MS = 30 * 6e4;
 var ALERT_CLEANUP_EVERY_MIN = 10;
 async function markAlertSearches(kv, savedIds, at) {
@@ -992,14 +983,15 @@ function idleAlertSearches(savedIds, markerKeys, now) {
   const last = lastAlertTimes(markerKeys);
   return savedIds.filter((id) => id.startsWith(ALERT_SEARCH_PREFIX) && (last.get(id) ?? 0) < now - ALERT_IDLE_MS);
 }
-var ALERT_CLEANUP_MIN_CALLS = 2;
+var ALERT_CLEANUP_MIN_CALLS = 3;
 var isAlertCleanupMinute = (now) => Math.floor(now / 6e4) % ALERT_CLEANUP_EVERY_MIN === 0;
 async function cleanupAlertSearches(api, kv, now, maxCalls = Infinity) {
   if (maxCalls < ALERT_CLEANUP_MIN_CALLS)
     return { deleted: [], errors: [] };
   let left = maxCalls - ALERT_CLEANUP_MIN_CALLS;
-  const [ids, keys] = await Promise.all([api.listSavedSearchIds(ALERT_SEARCH_PREFIX), kv.keys(ALERT_MARK_PREFIX)]);
-  const idle = new Set(idleAlertSearches(ids, keys, now));
+  const [ids, keys, foreign] = await Promise.all([api.listSavedSearchIds(ALERT_SEARCH_PREFIX), kv.keys(ALERT_MARK_PREFIX), kv.keys(ALERT_FOREIGN_PREFIX)]);
+  const theirs = new Set(foreign.map((k) => k.slice(ALERT_FOREIGN_PREFIX.length)));
+  const idle = new Set(idleAlertSearches(ids, keys, now).filter((id) => !theirs.has(id)));
   const last = lastAlertTimes(keys);
   const deleted = [];
   const errors = [];
@@ -1012,6 +1004,10 @@ async function cleanupAlertSearches(api, kv, now, maxCalls = Infinity) {
       deleted.push(id);
     } catch (e) {
       errors.push(`${id}: ${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof ApiError && e.status === 403 && left > 0) {
+        left--;
+        await kv.put(`${ALERT_FOREIGN_PREFIX}${id}`, { at: now }).catch(() => void 0);
+      }
     }
   }
   const stale = keys.filter((k) => {
@@ -1020,7 +1016,8 @@ async function cleanupAlertSearches(api, kv, now, maxCalls = Infinity) {
       return true;
     return deleted.includes(m[1]) || !ids.includes(m[1]) || Number(m[2]) < (last.get(m[1]) ?? 0);
   });
-  await Promise.all(stale.slice(0, Math.max(0, left)).map((k) => kv.delete(k).catch(() => void 0)));
+  const goneForeign = foreign.filter((k) => !ids.includes(k.slice(ALERT_FOREIGN_PREFIX.length)));
+  await Promise.all([...stale, ...goneForeign].slice(0, Math.max(0, left)).map((k) => kv.delete(k).catch(() => void 0)));
   return { deleted, errors };
 }
 
@@ -1344,10 +1341,10 @@ var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+da
 // shared/notify.ts
 var ALERTS_LAKE = "default";
 var ALERTS_RETENTION_DAYS = 30;
-var ALERT_CRON = "*/5 * * * *";
-var ALERT_EARLIEST = "-10m";
-var ALERT_LATEST = "-5m";
-var ALERT_DELAY_TEXT = "within about 10 minutes";
+var ALERT_LEAD_MS = 6e4;
+var ALERT_EARLIEST = "-1h";
+var ALERT_LATEST = "now";
+var ALERT_DELAY_TEXT = "within about 1 to 3 minutes";
 var NOTIFY_TYPES = {
   webhook: "Webhook",
   slack: "Slack",
@@ -1375,11 +1372,21 @@ function notifyKey(t) {
 function normalizeRecipients(to) {
   return (to ?? "").split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean).join(",");
 }
-function alertSavedSearchId(t) {
-  return `${ALERT_SEARCH_PREFIX}${notifyKey(t)}`;
+function alertId(runId, nowMs) {
+  return `a${Math.floor(nowMs).toString(36)}${fnv(runId)}`;
 }
-function alertNotificationId(t) {
-  return `${alertSavedSearchId(t)}_notify`;
+function alertSavedSearchId(alert) {
+  return `${ALERT_SEARCH_PREFIX}${alert}`;
+}
+function alertNotificationId(t, alert) {
+  return `${alertSavedSearchId(alert)}__${notifyKey(t)}_notify`;
+}
+function alertFireAt(nowMs) {
+  return Math.ceil((nowMs + ALERT_LEAD_MS) / 6e4) * 6e4;
+}
+function onceCron(atMs) {
+  const d = new Date(atMs);
+  return `${d.getUTCMinutes()} ${d.getUTCHours()} ${d.getUTCDate()} ${d.getUTCMonth() + 1} *`;
 }
 function validateNotify(targets) {
   const out = [];
@@ -1396,7 +1403,7 @@ function validateNotify(targets) {
   }
   return out;
 }
-function notifyEventQuery(run, targets, nowSec, override = {}) {
+function notifyEventQuery(run, alert, nowSec, override = {}) {
   const leaves = run.chunks.filter((c) => c.status !== "split");
   const done = leaves.filter((c) => c.status === "completed").length;
   const failed = leaves.filter((c) => c.status === "failed").length;
@@ -1410,7 +1417,7 @@ function notifyEventQuery(run, targets, nowSec, override = {}) {
     `chunks=${leaves.length}`,
     `chunks_completed=${done}`,
     `chunks_failed=${failed}`,
-    `notify=${kqlString(`|${targets.map(notifyKey).join("|")}|`)}`,
+    `alert_id=${kqlString(alert)}`,
     `message=${kqlString(override.message ?? alertMessage(run, done, leaves.length, failed))}`
   ];
   return `print ${fields.join(", ")} | export to lake ${ALERTS_DATASET}`;
@@ -1418,29 +1425,27 @@ function notifyEventQuery(run, targets, nowSec, override = {}) {
 function alertMessage(run, done, total, failed) {
   return `Search Splitter run "${run.config.name}" finished ${run.status.replaceAll("_", " ")}: ${done} of ${total} chunks completed${failed ? `, ${failed} failed` : ""}.`;
 }
-function alertSavedSearchName(t) {
-  const id = t.id.replace(/[^a-zA-Z0-9 _-]+/g, "_");
-  const key = notifyKey(t);
-  const name = `Search Splitter alerts ${id}${normalizeRecipients(t.to) ? ` ${key.slice(key.lastIndexOf("_") + 1)}` : ""}`;
-  return name.slice(0, 256);
+function alertSavedSearchName(runName, alert) {
+  const name = runName.replace(/[^a-zA-Z0-9 _-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  return `Search Splitter alert ${name ? `${name} ` : ""}${alert}`.slice(0, 256);
 }
-function alertSavedSearch(t) {
+function alertSavedSearch(alert, runName, nowMs) {
   return {
-    id: alertSavedSearchId(t),
-    name: alertSavedSearchName(t),
-    description: "Created by the Search Splitter app. Notifies this target when a Search Splitter run alert is written. The app keeps its notification up to date; keep the query as it is. Delete it in Search Splitter (Health, Alert searches) when you no longer use alerts.",
-    query: `dataset=${kqlString(ALERTS_DATASET)} | where notify contains ${kqlString(`|${notifyKey(t)}|`)} | project _time, run_name, status, message, chunks, chunks_completed, chunks_failed, run_id`,
+    id: alertSavedSearchId(alert),
+    name: alertSavedSearchName(runName, alert),
+    description: "Created by the Search Splitter app for one run alert. It runs once, a minute or two after the run finishes, notifies the alert's targets, and the app deletes it about 30 minutes later.",
+    query: `dataset=${kqlString(ALERTS_DATASET)} | where alert_id == ${kqlString(alert)} | project _time, run_name, status, message, chunks, chunks_completed, chunks_failed, run_id`,
     earliest: ALERT_EARLIEST,
     latest: ALERT_LATEST,
-    schedule: { enabled: true, cronSchedule: ALERT_CRON, tz: "UTC", keepLastN: 10, notifications: { disabled: false } }
+    schedule: { enabled: true, cronSchedule: onceCron(alertFireAt(nowMs)), tz: "UTC", jitterPercent: 0, keepLastN: 1, notifications: { disabled: false } }
   };
 }
-function alertNotification(t) {
-  const savedQueryId = alertSavedSearchId(t);
+function alertNotification(t, alert) {
+  const savedQueryId = alertSavedSearchId(alert);
   const message = ALERT_MESSAGE;
   const to = normalizeRecipients(t.to);
   return {
-    id: alertNotificationId(t),
+    id: alertNotificationId(t, alert),
     condition: "search",
     disabled: false,
     conf: { savedQueryId, triggerType: "resultsCount", triggerComparator: ">", triggerCount: 0, message },
@@ -1458,21 +1463,6 @@ function describeTarget(t) {
     return "System Messages (the Cribl notification bell)";
   const kind = NOTIFY_TYPES[t.type ?? ""] ?? "Target";
   return `${kind} ${t.id}${t.type === "smtp" && t.to ? ` (to ${normalizeRecipients(t.to)})` : ""}`;
-}
-function notificationOutdated(stored, t) {
-  const want = alertNotification(t);
-  if (stored.conf?.message !== want.conf.message)
-    return true;
-  if ((stored.targets ?? []).join(",") !== want.targets.join(","))
-    return true;
-  const c = stored.targetConfigs?.find((x) => x.id === t.id)?.conf;
-  if (c?.includeResults !== true)
-    return true;
-  if (t.type === "smtp") {
-    if (c?.subject !== ALERT_SUBJECT || c?.body !== ALERT_MESSAGE)
-      return true;
-  }
-  return false;
 }
 
 // shared/engine/core.ts
@@ -1630,48 +1620,35 @@ async function raiseAlert(run, deps) {
     log(run, now, "warn", `Could not send the alert: ${errMessage(e)}. It is still shown on the Runs page.`);
   }
 }
-async function ensureAlertSearch(t, api) {
-  const id = alertSavedSearchId(t);
-  const existing = await api.getSavedSearch(id);
-  if (!existing)
-    await api.createSavedSearch(alertSavedSearch(t));
-  const items = existing?.schedule?.notifications?.items ?? [];
-  const mine = items.find((n) => n.id === alertNotificationId(t));
-  if (!mine) {
-    await api.createSavedSearchNotification(id, alertNotification(t));
-    return "created";
-  }
-  if (notificationOutdated(mine, t)) {
-    await api.updateSavedSearchNotification(id, alertNotificationId(t), alertNotification(t));
-    return "updated";
-  }
-  return void 0;
-}
 async function queueAlert(api, run, targets, nowMs, override, mark) {
+  const alert = alertId(run.id, nowMs);
+  const savedId = alertSavedSearchId(alert);
+  const fireAt = alertFireAt(nowMs);
+  const fail = (why) => ({ ready: [], problems: [why], savedId, fireAt });
+  await mark?.([savedId], nowMs).catch(() => void 0);
+  await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
+  const nowSec = Math.floor(nowMs / 1e3);
+  try {
+    await api.createJob(notifyEventQuery(run, alert, nowSec, override), nowSec - 60, nowSec);
+  } catch (e) {
+    return fail(`writing the alert event: ${errMessage(e)}`);
+  }
+  try {
+    await api.createSavedSearch(alertSavedSearch(alert, run.config.name, nowMs));
+  } catch (e) {
+    return fail(`creating the alert search ${savedId}: ${errMessage(e)}${notifyHint(e)}`);
+  }
   const ready = [];
   const problems = [];
-  const updated = [];
-  await mark?.(targets.map(alertSavedSearchId), nowMs).catch(() => void 0);
-  await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
   for (const t of targets) {
     try {
-      if (await ensureAlertSearch(t, api) === "updated")
-        updated.push(alertNotificationId(t));
+      await api.createSavedSearchNotification(savedId, alertNotification(t, alert));
       ready.push(t);
     } catch (e) {
       problems.push(`${describeTarget(t)}: ${errMessage(e)}${notifyHint(e)}`);
     }
   }
-  if (ready.length) {
-    try {
-      const nowSec = Math.floor(nowMs / 1e3);
-      await api.createJob(notifyEventQuery(run, ready, nowSec, override), nowSec - 60, nowSec);
-    } catch (e) {
-      problems.push(`writing the alert event: ${errMessage(e)}`);
-      ready.length = 0;
-    }
-  }
-  return { ready, problems, updated };
+  return { ready, problems, savedId, fireAt };
 }
 async function notifyTargets(run, targets, deps, now) {
   let r;
@@ -1682,12 +1659,10 @@ async function notifyTargets(run, targets, deps, now) {
     log(run, now, "warn", `Could not create the alerts dataset ${ALERTS_DATASET}: ${errMessage(e)}${notifyHint(e)}. The alert is still shown on the Runs page.`);
     return;
   }
-  const { ready, problems, updated } = r;
-  for (const id of updated)
-    log(run, now, "info", `Updated the alert notification ${id} to the current message.`);
+  const { ready, problems } = r;
   run.alerted = { at: now, notified: ready.map((t) => t.id), ...problems.length ? { error: problems.join("; ") } : {} };
   if (ready.length)
-    log(run, now, "info", `Alert queued for ${ready.map(describeTarget).join(", ")}. Cribl notifies ${ready.length === 1 ? "it" : "them"} ${ALERT_DELAY_TEXT}, from the saved ${ready.length === 1 ? "search" : "searches"} ${ready.map(alertSavedSearchId).join(", ")}.`);
+    log(run, now, "info", `Alert queued for ${ready.map(describeTarget).join(", ")}. Cribl runs the alert search ${r.savedId} at ${new Date(r.fireAt).toISOString().slice(11, 16)} UTC and notifies ${ready.length === 1 ? "it" : "them"} then (${ALERT_DELAY_TEXT}).`);
   if (problems.length)
     log(run, now, "warn", `Could not alert ${problems.join("; ")}. The alert is still shown on the Runs page.`);
 }
@@ -2888,7 +2863,9 @@ function summarize(run) {
 }
 function streamHoldOf(run) {
   const hold = (run.streamSetup ?? []).flatMap((s) => s.state === "pending" && s.awaiting && run.status === "running" ? [{ group: s.group, awaiting: s.awaiting }] : []);
-  return hold.length ? { streamHold: hold } : {};
+  const FIN = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+  const cleanup = FIN.has(run.status) ? [...new Set((run.streamSetup ?? []).filter((s) => s.cleanupUncommitted && s.cleanup === "completed").map((s) => s.group))] : [];
+  return { ...hold.length ? { streamHold: hold } : {}, ...cleanup.length ? { streamCleanup: cleanup } : {} };
 }
 var LATE_WAKE_PREFIX = "late~";
 var lateWakeId = (runId) => `${LATE_WAKE_PREFIX}${runId}`;
@@ -2900,6 +2877,8 @@ function needsEngine(run) {
   if (run.status === "paused")
     return run.chunks.some((c) => c.status === "running" || c.status === "launching");
   if (run.streamSetup?.some((s) => s.cleanup === "pending" || s.cleanup === "running") && FINISHED.has(run.status))
+    return true;
+  if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED.has(run.status))
     return true;
   if (run.lateCheck?.state === "running" && FINISHED.has(run.status))
     return true;
@@ -3305,7 +3284,55 @@ function routingPending(run) {
   return (run.streamSetup ?? []).filter((s) => s.state === "pending");
 }
 function routingCleanupDue(run, now) {
-  return (run.streamSetup ?? []).some((s) => (s.cleanup === "pending" || s.cleanup === "running") && (s.retryAt ?? 0) <= now);
+  return (run.streamSetup ?? []).some((s) => (s.cleanup === "pending" || s.cleanup === "running") && (s.retryAt ?? 0) <= now || cleanupWatchDue(s, now));
+}
+var CLEANUP_WATCH_MS = 24 * 36e5;
+function cleanupWatching(s) {
+  return !!s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0;
+}
+function cleanupWatchDue(s, now) {
+  return cleanupWatching(s) && ((s.cleanupCheckAt ?? 0) <= now || (s.cleanupWatchUntil ?? 0) <= now);
+}
+function watchCleanup(s, now, checkNow = false) {
+  s.cleanupWatchUntil = now + CLEANUP_WATCH_MS;
+  s.cleanupCheckAt = checkNow ? now : now + AWAIT_POLL_MS;
+}
+async function checkCleanupLive(run, deps) {
+  for (const s of run.streamSetup ?? []) {
+    const now = deps.now();
+    if (!cleanupWatchDue(s, now))
+      continue;
+    if (s.cleanupWatchUntil <= now) {
+      delete s.cleanupWatchUntil;
+      delete s.cleanupCheckAt;
+      log(run, now, "info", `Stopped checking Worker Group ${s.group} for the cleanup's commit and deploy after a day. Commit and deploy it in Stream, then choose Check again on the run page.`);
+      continue;
+    }
+    s.cleanupCheckAt = now + AWAIT_POLL_MS;
+    const files = s.commitFiles ?? configFiles(s.group, { router: !!s.routerId || !!s.removedOutputs?.length });
+    let pending;
+    let live;
+    try {
+      pending = pendingConflicts(await deps.api.versionStatus(s.group), files);
+      live = await deps.api.groupConfigVersion(s.group).catch(() => void 0);
+    } catch (e) {
+      if (isTransient(e))
+        continue;
+      throw e;
+    }
+    if (pending.length)
+      continue;
+    if (s.cleanupBaseVersion && (!live || sameVersion(live, s.cleanupBaseVersion)))
+      continue;
+    delete s.cleanupUncommitted;
+    delete s.commitFiles;
+    delete s.cleanupWatchUntil;
+    delete s.cleanupCheckAt;
+    s.cleanupLiveAt = now;
+    const gone = [s.written ? `Route ${s.routeId} is disabled` : `Route ${s.routeId}`, ...s.written ? [] : [...s.routerId ? [`Output Router ${s.routerId}`] : [], ...(s.removedOutputs ?? []).map((id) => `Cribl Lake Destination ${id}`)]];
+    const list = s.written ? gone[0] : `${gone.join(", ")} ${gone.length === 1 ? "is" : "are"} gone`;
+    log(run, now, "info", s.cleanupBaseVersion ? `Cleanup is live in Stream: ${list} in Worker Group ${s.group} (version ${live.slice(0, 7)}).` : `Cleanup is committed in Worker Group ${s.group}. The app can't read which version the group runs; make sure ${s.group} is deployed.`);
+  }
 }
 function routingWait(run, s, now, e, what) {
   if (!isTransient(e))
@@ -3409,7 +3436,7 @@ async function setupStreamRouting(run, deps) {
             const out = buildLakeOutput(l.datasetId);
             await deps.api.putStreamOutput(s.group, out);
             (s.createdOutputs ??= []).push(String(out.id));
-            log(run, deps.now(), "info", `Added Cribl Lake Destination ${out.id} in Worker Group ${s.group}, writing to Lake dataset ${l.datasetId}. It stays after the run.`);
+            log(run, deps.now(), "info", `Added Cribl Lake Destination ${out.id} in Worker Group ${s.group}, writing to Lake dataset ${l.datasetId}. Cleanup removes it after the run unless something else sends to it; the Lake dataset stays (Cleanup page).`);
           }
           if (s.routerId)
             await deps.api.putStreamOutput(s.group, buildRouter(s));
@@ -3583,6 +3610,9 @@ async function cleanupStreamRouting(run, deps) {
         const what = `Route ${s.routeId}${removed.length ? `, ${removed.join(", ")}` : s.routerId && mode !== "remove" ? ` (Output Router ${s.routerId} kept, unused)` : ""} in Worker Group ${s.group}`;
         s.cleanupUncommitted = true;
         s.commitFiles = files;
+        s.cleanupBaseVersion = await deps.api.groupConfigVersion(s.group).catch(() => void 0);
+        delete s.cleanupLiveAt;
+        watchCleanup(s, deps.now());
         log(run, deps.now(), "warn", `${verb} ${what}. To finish, commit ${shortFiles(files)} in Worker Group ${s.group} in Stream and deploy it; until then the group keeps running the old version.${keptLake.length ? ` Kept ${keptLake.join(", ")}: another Route or Output Router still sends to ${keptLake.length === 1 ? "it" : "them"}.` : ""}${s.createdDatasets?.length && mode === "remove" ? ` The Lake ${s.createdDatasets.length === 1 ? "dataset" : "datasets"} ${s.createdDatasets.join(", ")} and ${s.createdDatasets.length === 1 ? "its" : "their"} events stay in Lake.` : ""}${s.enabledSource ? ` The Cribl HTTP Source ${CRIBL_HTTP_ID} stays on.` : ""}`);
         s.cleanup = "completed";
         s.written = mode === "disable";
@@ -3623,6 +3653,10 @@ function reactivateRouting(run) {
     delete s.baseVersion;
     delete s.othersUndeployed;
     delete s.cleanupUncommitted;
+    delete s.cleanupBaseVersion;
+    delete s.cleanupWatchUntil;
+    delete s.cleanupCheckAt;
+    delete s.cleanupLiveAt;
     delete s.removedOutputs;
     delete s.commitFiles;
     if (s.shared)
@@ -3699,8 +3733,10 @@ async function stepRun(input, deps) {
       else
         await sendAndCleanup(run, deps);
     }
-    if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now()))
+    if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now())) {
       await cleanupStreamRouting(run, deps);
+      await checkCleanupLive(run, deps);
+    }
     if (TERMINAL.has(run.status) && run.config.alert && !run.alerted)
       await raiseAlert(run, deps);
     if (TERMINAL.has(run.status) && lateRecountDue(run, deps.now()))
@@ -3714,8 +3750,10 @@ async function stepRun(input, deps) {
   return finish(run, before, now, deps);
 }
 async function finishAfterAlert(run, before, now, deps) {
-  if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now()))
+  if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now())) {
     await cleanupStreamRouting(run, deps).catch(() => void 0);
+    await checkCleanupLive(run, deps).catch(() => void 0);
+  }
   if (TERMINAL.has(run.status) && run.config.alert && !run.alerted)
     await raiseAlert(run, deps).catch(() => void 0);
   return finish(run, before, now, deps);
@@ -4710,6 +4748,20 @@ async function applyCommand(input, cmd, deps) {
         log(run, now, "info", `Stream Route cleanup requested by ${cmd.by ?? "user"}.`);
       break;
     }
+    case "checkCleanup": {
+      if (!TERMINAL.has(run.status))
+        break;
+      let n = 0;
+      for (const x of run.streamSetup ?? []) {
+        if (!x.cleanupUncommitted || x.cleanup !== "completed")
+          continue;
+        watchCleanup(x, now, true);
+        n++;
+      }
+      if (n)
+        log(run, now, "info", `Check for the Stream cleanup's commit and deploy requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
     case "refreshCounts": {
       const r = await refreshCounts(run, deps);
       run.countsRefresh = { at: now, ...r };
@@ -4857,6 +4909,9 @@ function waitingReason(run, now) {
     if (s.error)
       return s.error;
   }
+  const cleanup = (run.streamSetup ?? []).find((s) => s.cleanupUncommitted && s.cleanup === "completed");
+  if (cleanup && run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send")
+    return `Cleanup: commit and deploy Worker Group ${cleanup.group} in Stream to make the cleanup live.`;
   if (run.throttle && run.throttle.limit < run.config.concurrency)
     return `Cribl Search is throttling: running ${run.throttle.limit} of ${run.config.concurrency} chunks at a time.`;
   if (run.status === "running" && run.heartbeat && now - run.heartbeat.at > 10 * 6e4)

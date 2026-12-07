@@ -662,16 +662,6 @@ var CriblApi = class {
       return toError(res);
     return true;
   }
-  /** Replaces a saved search's notification (PATCH /search/saved/:id/notifications/:notificationId). */
-  async updateSavedSearchNotification(savedId, notificationId, body) {
-    const res = await this.call(`/m/${SEARCH_GROUP}/search/saved/${encodeURIComponent(savedId)}/notifications/${encodeURIComponent(notificationId)}`, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    if (!res.ok)
-      return toError(res);
-  }
   /**
    * Sends Cribl's test message through a notification target, like Test Target in Cribl
    * (POST /notification-targets/:id/test). For email targets Cribl sends right away and answers
@@ -2315,7 +2305,9 @@ function summarize(run) {
 }
 function streamHoldOf(run) {
   const hold = (run.streamSetup ?? []).flatMap((s) => s.state === "pending" && s.awaiting && run.status === "running" ? [{ group: s.group, awaiting: s.awaiting }] : []);
-  return hold.length ? { streamHold: hold } : {};
+  const FIN = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+  const cleanup = FIN.has(run.status) ? [...new Set((run.streamSetup ?? []).filter((s) => s.cleanupUncommitted && s.cleanup === "completed").map((s) => s.group))] : [];
+  return { ...hold.length ? { streamHold: hold } : {}, ...cleanup.length ? { streamCleanup: cleanup } : {} };
 }
 var LATE_WAKE_PREFIX = "late~";
 var lateWakeId = (runId) => `${LATE_WAKE_PREFIX}${runId}`;
@@ -2327,6 +2319,8 @@ function needsEngine(run) {
   if (run.status === "paused")
     return run.chunks.some((c) => c.status === "running" || c.status === "launching");
   if (run.streamSetup?.some((s) => s.cleanup === "pending" || s.cleanup === "running") && FINISHED.has(run.status))
+    return true;
+  if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED.has(run.status))
     return true;
   if (run.lateCheck?.state === "running" && FINISHED.has(run.status))
     return true;
@@ -2562,11 +2556,17 @@ function describeLate(lc) {
 }
 
 // shared/engine/stream.ts
+var CLEANUP_WATCH_MS = 24 * 36e5;
+function watchCleanup(s, now, checkNow = false) {
+  s.cleanupWatchUntil = now + CLEANUP_WATCH_MS;
+  s.cleanupCheckAt = checkNow ? now : now + AWAIT_POLL_MS;
+}
 function routingRetryDone(s) {
   delete s.errorSince;
   delete s.retries;
   delete s.retryAt;
 }
+var AWAIT_POLL_MS = 3e4;
 var GROUP_LOCK_MS = 5 * 6e4;
 function reactivateRouting(run) {
   for (const s of run.streamSetup ?? []) {
@@ -2583,6 +2583,10 @@ function reactivateRouting(run) {
     delete s.baseVersion;
     delete s.othersUndeployed;
     delete s.cleanupUncommitted;
+    delete s.cleanupBaseVersion;
+    delete s.cleanupWatchUntil;
+    delete s.cleanupCheckAt;
+    delete s.cleanupLiveAt;
     delete s.removedOutputs;
     delete s.commitFiles;
     if (s.shared)
@@ -3044,6 +3048,20 @@ async function applyCommand(input, cmd, deps2) {
       }
       if (n2)
         log(run, now, "info", `Stream Route cleanup requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
+    case "checkCleanup": {
+      if (!TERMINAL.has(run.status))
+        break;
+      let n2 = 0;
+      for (const x of run.streamSetup ?? []) {
+        if (!x.cleanupUncommitted || x.cleanup !== "completed")
+          continue;
+        watchCleanup(x, now, true);
+        n2++;
+      }
+      if (n2)
+        log(run, now, "info", `Check for the Stream cleanup's commit and deploy requested by ${cmd.by ?? "user"}.`);
       break;
     }
     case "refreshCounts": {
@@ -4017,7 +4035,7 @@ var SPEC_SCHEMA = {
     lateRecountMinutes: { type: "integer", minimum: 0, maximum: 10080, description: "Minutes after the run finishes to count each chunk again and report chunks that gained events (late data). Reports only; nothing is resent. 0 = off." },
     alertTargets: {
       type: "array",
-      description: "Cribl notification targets to alert (Webhook, Slack, PagerDuty, SNS, Email), from list_notification_targets. Email targets need to (comma-separated recipients). Delivered within about 10 minutes through a scheduled saved search per target. Omit for in-app only.",
+      description: "Cribl notification targets to alert (Webhook, Slack, PagerDuty, SNS, Email), from list_notification_targets. Email targets need to (comma-separated recipients). Cribl sends it about 1 to 3 minutes after the run finishes, from a one-time saved search the app creates for each alert. Omit for in-app only.",
       items: { type: "object", properties: { id: { type: "string" }, type: { type: "string" }, to: { type: "string" } }, required: ["id"] }
     },
     timeZone: { type: "string", enum: ["local", "utc"] }
