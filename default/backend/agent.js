@@ -574,37 +574,6 @@ var CriblApi = class {
       return void 0;
     return items.map((c) => ({ hash: String(c?.hash ?? ""), date: c?.date })).filter((c) => c.hash);
   }
-  /** Commits only the given files in the group (effective config). Returns the commit id, or
-   * undefined when there was nothing to commit. */
-  async commitFiles(group, files, message) {
-    const res = await this.call("/version/commit", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ message, group, effective: true, files })
-    });
-    if (!res.ok)
-      return toError(res);
-    const c = (await res.json())?.items?.[0]?.commit;
-    return typeof c === "string" && c ? c : void 0;
-  }
-  /** Deploys a commit to a Stream Worker Group (POST; the older PATCH form as a fallback). */
-  async deployGroup(group, version) {
-    const path = `/products/stream/groups/${encodeURIComponent(group)}/deploy`;
-    const init = { headers: { "content-type": "application/json" }, body: JSON.stringify({ version }) };
-    const res = await this.call(path, { method: "POST", ...init });
-    if (res.ok)
-      return;
-    if (res.status !== 404 && res.status !== 405)
-      return toError(res);
-    const old = await this.call(path, { method: "PATCH", ...init });
-    if (old.ok)
-      return;
-    if (old.status !== 404 && old.status !== 405)
-      return toError(old);
-    const legacy = await this.call(`/master/groups/${encodeURIComponent(group)}/deploy`, { method: "PATCH", ...init });
-    if (!legacy.ok)
-      return toError(legacy);
-  }
   /** The config version a group runs. */
   async groupConfigVersion(group) {
     const res = await this.call(`/products/stream/groups/${encodeURIComponent(group)}/configVersion`);
@@ -1418,7 +1387,6 @@ function planStreamChanges(setups, routingFor) {
       lakeDestinations: (s.lakeOutputs ?? []).map((l) => ({ id: lakeOutputId(l.datasetId), dataset: l.datasetId })),
       enableSource: enable,
       commitFiles: configFiles(s.group, { router: touchesOutputs(s), input: enable }),
-      deploy: r?.deploy === "manual" ? "manual" : r?.deployOthers ? "others" : "wait",
       afterRun: s.shared ? "reused" : cleanupLabel(r?.cleanup ?? "remove")
     };
   });
@@ -1429,10 +1397,10 @@ function describeStreamChanges(p) {
     `${p.route.reusable ? "Uses the reusable Route" : "Adds Route"} ${p.route.id} at the top of the Routing table: ${p.route.pipeline === PASSTHRU ? "passthru (events unchanged)" : `through Pipeline ${p.route.pipeline}`}, only events where ${p.route.filter}, to ${p.router ? `Output Router ${p.router.id}` : `Destination ${p.route.to}`}.${p.route.reusable ? " If it is already in place, nothing changes and nothing is deployed." : ""}`,
     ...p.router ? [`Adds Output Router ${p.router.id}, copying every event to ${p.router.outputs.join(", ")}.`] : [],
     ...p.createDatasets.map((d) => `Creates Lake dataset ${d.id} (${d.retentionDays} days retention) if it doesn't exist.`),
-    ...p.lakeDestinations.map((d) => `Adds Cribl Lake Destination ${d.id}, writing to Lake dataset ${d.dataset}, if it isn't there yet. It stays after the run.`),
+    ...p.lakeDestinations.map((d) => `Adds Cribl Lake Destination ${d.id}, writing to Lake dataset ${d.dataset}, if it isn't there yet.`),
     ...p.enableSource ? [`Turns on the Cribl HTTP Source ${CRIBL_HTTP_ID} if it is off.`] : [],
-    p.deploy === "manual" ? `Commits and deploys nothing: you commit ${files} and deploy ${p.group} in Stream; the run waits until ${p.group} runs that version.` : p.deploy === "others" ? `Commits only ${files} and deploys ${p.group}. Other committed, undeployed changes in ${p.group} go live too, as you chose.` : `Commits only ${files} and deploys ${p.group}. If ${p.group} has other people's committed changes that aren't deployed, it waits for a deploy in Stream instead.`,
-    p.afterRun === "reused" ? "The Route stays after the run for later runs to the same Destinations." : `When the run ends, the Route is ${p.afterRun}${p.afterRun === "kept" ? "" : " and that change is committed the same way"}.`
+    `Then the run is on hold: the app doesn't commit or deploy. In Stream, commit ${files} and deploy ${p.group}; the run starts sending by itself once ${p.group} runs that version.`,
+    p.afterRun === "reused" ? "The Route stays after the run for later runs to the same Destinations." : p.afterRun === "removed" ? `When the run ends, the app removes what it added (the Route${p.router ? ", the Output Router" : ""}${p.lakeDestinations.length ? " and any Lake Destination it created that nothing else uses" : ""}); commit and deploy ${p.group} again to finish.` : p.afterRun === "disabled" ? `When the run ends, the app disables the Route; commit and deploy ${p.group} again to finish.` : "When the run ends, everything stays in Stream."
   ];
 }
 
@@ -1847,6 +1815,9 @@ function rowLimitApplies(config) {
   if (config.delivery === "export")
     return config.export?.kind === "search" && !!config.export.tee;
   return false;
+}
+function keptResultsCapCount(config) {
+  return config.delivery === "export" && config.export?.kind === "lake" && !!config.export.tee;
 }
 
 // shared/engine/chunks.ts
@@ -2338,8 +2309,13 @@ function summarize(run) {
     after: run.after,
     part: run.part,
     concurrency: run.throttle?.limit ?? run.config.concurrency,
-    startAt: run.startAt
+    startAt: run.startAt,
+    ...streamHoldOf(run)
   };
+}
+function streamHoldOf(run) {
+  const hold = (run.streamSetup ?? []).flatMap((s) => s.state === "pending" && s.awaiting && run.status === "running" ? [{ group: s.group, awaiting: s.awaiting }] : []);
+  return hold.length ? { streamHold: hold } : {};
 }
 var LATE_WAKE_PREFIX = "late~";
 var lateWakeId = (runId) => `${LATE_WAKE_PREFIX}${runId}`;
@@ -2607,6 +2583,8 @@ function reactivateRouting(run) {
     delete s.baseVersion;
     delete s.othersUndeployed;
     delete s.cleanupUncommitted;
+    delete s.removedOutputs;
+    delete s.commitFiles;
     if (s.shared)
       delete s.written;
     routingRetryDone(s);
@@ -2624,6 +2602,242 @@ function failBatch(b, now, reason) {
   if (b.tryTag)
     b.oldTags = [.../* @__PURE__ */ new Set([...b.oldTags ?? [], b.tryTag])];
   delete b.jobId;
+}
+
+// shared/validate.ts
+function findGapsAndOverlaps(run) {
+  const leaves = leafChunks(run.chunks);
+  const gaps = [];
+  const overlaps = [];
+  let cursor = run.config.earliest;
+  for (const c of leaves) {
+    if (c.earliest > cursor)
+      gaps.push({ from: cursor, to: c.earliest });
+    if (c.earliest < cursor)
+      overlaps.push({ from: c.earliest, to: Math.min(cursor, c.latest) });
+    cursor = Math.max(cursor, c.latest);
+  }
+  if (cursor < run.config.latest)
+    gaps.push({ from: cursor, to: run.config.latest });
+  return { gaps, overlaps };
+}
+var n = (v) => v.toLocaleString();
+function validateRun(run) {
+  const leaves = leafChunks(run.chunks);
+  const checks = [];
+  const { gaps, overlaps } = findGapsAndOverlaps(run);
+  checks.push({
+    id: "coverage",
+    label: "Chunks cover the whole time range",
+    state: gaps.length || overlaps.length ? "fail" : "pass",
+    detail: gaps.length || overlaps.length ? `${gaps.length} ${gaps.length === 1 ? "gap" : "gaps"} and ${overlaps.length} ${overlaps.length === 1 ? "overlap" : "overlaps"} found.` : `${n(leaves.length)} back-to-back windows, no gaps or overlaps.`
+  });
+  const notDone = leaves.filter((c) => c.status !== "completed");
+  checks.push({
+    id: "completed",
+    label: "Every chunk completed",
+    state: notDone.length ? run.status === "running" ? "unknown" : "fail" : "pass",
+    detail: notDone.length ? `${n(notDone.length)} of ${n(leaves.length)} not completed.` : `All ${n(leaves.length)} completed.`
+  });
+  const counted = leaves.filter((c) => c.eventCount !== void 0 || c.sentCount !== void 0);
+  const truncated = leaves.filter((c) => c.maybeTruncated);
+  const minimum = leaves.filter((c) => c.countIsMinimum);
+  const splits = run.chunks.filter((c) => c.status === "split").length;
+  if (!rowLimitApplies(run.config)) {
+    checks.push({
+      id: "row-limit",
+      label: "Row limit",
+      state: minimum.length ? "unknown" : "pass",
+      detail: minimum.length ? `The row limit doesn't cut off what this run writes, but ${n(minimum.length)} ${minimum.length === 1 ? "chunk was" : "chunks were"} counted from results the search job kept (tee=true), which stop at ${n(run.config.rowLimit)}. Those counts are minimums. Turn tee off, or tag the export, for exact counts.` : run.config.delivery === "lake" ? "Does not apply: export to lake writes every event, and the cache is counted directly." : "Does not apply: the export writes every event, and only the results a search job keeps are capped."
+    });
+  } else
+    checks.push({
+      id: "row-limit",
+      label: "No chunk reached the row limit",
+      state: truncated.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
+      detail: truncated.length ? `${n(truncated.length)} ${truncated.length === 1 ? "chunk" : "chunks"} returned ${n(run.config.rowLimit)} events or more and may be incomplete. Re-run with a smaller chunk size${run.config.delivery === "direct" || run.config.delivery === "export" ? "" : " or turn on auto-split"}.` : counted.length < leaves.length ? `Cribl did not report a count for ${n(leaves.length - counted.length)} ${leaves.length - counted.length === 1 ? "chunk" : "chunks"}.` : `All counts are under ${n(run.config.rowLimit)}${splits ? ` (${n(splits)} ${splits === 1 ? "chunk was" : "chunks were"} split automatically)` : ""}.`
+    });
+  if (run.config.delivery === "direct") {
+    const dropped = leaves.reduce((s, c) => s + (c.droppedCount ?? 0), 0);
+    const sent = leaves.reduce((s, c) => s + (c.sentCount ?? 0), 0);
+    const reported = leaves.filter((c) => c.sentCount !== void 0).length;
+    checks.push({
+      id: "dropped",
+      label: "No events dropped by send",
+      state: dropped ? "fail" : reported < leaves.length ? "unknown" : "pass",
+      detail: `${n(sent)} delivered, ${n(dropped)} dropped${reported < leaves.length ? `; ${n(leaves.length - reported)} ${leaves.length - reported === 1 ? "chunk" : "chunks"} reported no send metrics` : ""}.`
+    });
+  }
+  if (run.config.delivery === "export" && run.config.export) {
+    const t2 = run.config.export;
+    const dropped = leaves.reduce((s, c2) => s + (c2.droppedCount ?? 0), 0);
+    if (leaves.some((c2) => c2.droppedCount !== void 0)) {
+      checks.push({
+        id: "dropped",
+        label: "No events dropped by export",
+        state: dropped ? "fail" : "pass",
+        detail: `${n(dropped)} dropped${dropped ? ". Cribl drops events that do not fit the dataset (for example wrong field types)." : "."}`
+      });
+    }
+    const c = run.cache;
+    if (t2.tag && c) {
+      const tags = leaves.map((x) => x.cacheTag).filter((x) => !!x);
+      checks.push({
+        id: "duplicates",
+        label: "No duplicate events from retried attempts",
+        state: c.verify !== "completed" ? "unknown" : c.superseded ? "warn" : "pass",
+        detail: c.verify !== "completed" ? "Counted after every chunk finishes." : c.superseded ? `${n(c.superseded)} events in ${t2.datasetId} come from attempts that were retried. To read only the final attempts, use: ${exportCleanQuery(t2.datasetId, run.id, c.supersededTags ?? [], tags)}` : `${n(c.verifyCount ?? 0)} events in ${t2.datasetId}, all from the final attempt of each chunk.`
+      });
+    } else {
+      checks.push({
+        id: "duplicates",
+        label: "No duplicate events from retried attempts",
+        state: leaves.some((x) => (x.tries ?? x.attempts) > 1) ? "warn" : "pass",
+        detail: leaves.some((x) => (x.tries ?? x.attempts) > 1) ? "Some chunks were retried. Without tags, events from a failed attempt cannot be told apart in the dataset." : "No chunk was retried."
+      });
+    }
+  }
+  if (run.config.delivery === "lake" && run.cache) {
+    const c = run.cache;
+    const cached = c.verifyCount;
+    checks.push({
+      id: "cache-vs-sent",
+      label: "Everything in the cache was sent",
+      state: c.send !== "completed" || cached === void 0 || c.sendEvents === void 0 ? "unknown" : c.sendDropped ? "fail" : c.sendEvents === cached ? "pass" : c.sendEvents < cached ? "fail" : "warn",
+      detail: c.send !== "completed" ? "Not sent yet." : `Cache: ${cached === void 0 ? "?" : n(cached)}. Delivered: ${c.sendEvents === void 0 ? "?" : n(c.sendEvents)}. Dropped: ${n(c.sendDropped ?? 0)}.`
+    });
+  }
+  const cc = run.countCheck;
+  checks.push({
+    id: "source-counts",
+    label: "Each chunk's events match the source",
+    optional: !run.config.verifyCounts,
+    state: !run.config.verifyCounts ? "unknown" : !cc || cc.state === "pending" || cc.state === "running" ? "unknown" : cc.state === "failed" ? "warn" : cc.mismatched?.length ? "fail" : cc.unknown ? "warn" : "pass",
+    detail: !run.config.verifyCounts ? "Not checked. Turn on Verify counts against the source in New run to count each chunk at the source and compare." : !cc ? "Runs after the chunks finish." : cc.state === "pending" || cc.state === "running" ? "Counting the source for each chunk\u2026" : cc.state === "failed" ? "The count searches failed, so nothing could be compared." : describeCheck(cc)
+  });
+  const lc = run.lateCheck;
+  if (run.config.lateRecountMinutes || lc) {
+    checks.push({
+      id: "late-data",
+      label: "No data arrived after the chunks ran",
+      state: !lc || lc.state === "pending" || lc.state === "running" ? "unknown" : lc.state === "failed" ? "warn" : lc.grew?.length ? "fail" : "pass",
+      detail: !lc ? `Counted again ${run.config.lateRecountMinutes} minutes after the run finishes.` : lc.state === "pending" ? `Counts each chunk again at ${new Date(lc.dueAt).toISOString().replace("T", " ").slice(0, 16)} UTC.` : lc.state === "running" ? "Counting each chunk again\u2026" : lc.state === "failed" ? "The recount searches failed, so late data could not be checked." : describeLate(lc)
+    });
+  }
+  return checks;
+}
+function chunkVerdicts(run) {
+  const d = run.config.delivery;
+  const mismatched = new Set(run.countCheck?.mismatched ?? []);
+  const grew = new Map((run.lateCheck?.grew ?? []).map((g) => [g.id, g]));
+  const finished = run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send";
+  return leafChunks(run.chunks).map((c) => {
+    const review = [];
+    const missing = [];
+    if (c.status !== "completed") {
+      (finished ? review : missing).push(finished ? `Did not complete (${c.status}).` : "Not finished yet.");
+    } else {
+      if (c.maybeTruncated)
+        review.push(`Reached the row limit (${n(run.config.rowLimit)}), so it may be incomplete.`);
+      if (c.droppedCount)
+        review.push(`${n(c.droppedCount)} events dropped by ${d === "export" ? "export" : "send"}.`);
+      if (mismatched.has(c.id))
+        review.push(`The source count (${c.check?.source === void 0 ? "?" : n(c.check.source)}) differs from what was ${d === "lake" ? "cached" : d === "search" ? "found" : "delivered"}.`);
+      const g = grew.get(c.id);
+      if (g)
+        review.push(`Gained ${n(g.after - g.before)} events after it ran (late data).`);
+      if (d === "direct" && c.sentCount === void 0)
+        missing.push("Cribl reported no send metrics. Try Refresh counts from Cribl.");
+      else if (d === "export" && c.sentCount === void 0 && c.eventCount === void 0)
+        missing.push("Cribl reported no export statistics. Try Refresh counts from Cribl.");
+      else if (d === "lake" && c.eventCount === void 0)
+        missing.push(run.cache?.verify === "completed" ? "Not counted in the cache." : "Counted in the cache once every chunk is saved.");
+      else if (d === "search" && c.eventCount === void 0)
+        missing.push("Cribl reported no result count. Try Refresh counts from Cribl.");
+      if (c.countIsMinimum)
+        missing.push("The count is a minimum (the job kept only part of the results).");
+    }
+    return { id: c.id, verdict: review.length ? "review" : missing.length ? "unchecked" : "verified", reasons: [...review, ...missing] };
+  });
+}
+function runVerdict(run, checks = validateRun(run), chunks = chunkVerdicts(run)) {
+  const verified = chunks.filter((c) => c.verdict === "verified").length;
+  const base = { verified, total: chunks.length };
+  const counted = checks.filter((c) => !c.optional);
+  if (counted.some((c) => c.state === "fail") || chunks.some((c) => c.verdict === "review")) {
+    return { ...base, verdict: "review", title: "Some evidence needs review", text: "At least one check or chunk failed. See the checks and the chunks marked Needs review below." };
+  }
+  const complete = !counted.some((c) => c.state === "unknown") && chunks.every((c) => c.verdict === "verified");
+  if (run.config.delivery === "search") {
+    return complete ? { ...base, verdict: "no-send", title: "Every window was searched", text: "This run has no send step, so only the time coverage, completion and row-limit checks apply. They all passed." } : { ...base, verdict: "unchecked", title: "Not fully verified", text: "Some evidence is not available yet. A run that is unfinished, or whose counts Cribl did not report, cannot be fully verified." };
+  }
+  return complete ? { ...base, verdict: "verified", title: "No dropped data found", text: "Every window is covered, every chunk completed, no row limit was reached, and the counts agree." } : { ...base, verdict: "unchecked", title: "Not fully verified", text: "Some evidence is not available yet. A run that is unfinished, or whose statistics Cribl did not report, cannot be fully verified." };
+}
+function refreshableChunks(run) {
+  const d = run.config.delivery;
+  return leafChunks(run.chunks).filter((c) => c.status === "completed" && !!c.jobId).filter((c) => d === "direct" ? c.sentCount === void 0 : d === "export" ? c.sentCount === void 0 && c.eventCount === void 0 : d === "search" ? c.eventCount === void 0 : false).map((c) => c.id);
+}
+
+// shared/engine/refresh.ts
+var REFRESH_MAX_CHUNKS = 200;
+async function refreshCounts(run, deps2) {
+  const ids = new Set(refreshableChunks(run).slice(0, REFRESH_MAX_CHUNKS));
+  const d = run.config.delivery;
+  let updated = 0;
+  let missing = 0;
+  for (const c of leafChunks(run.chunks)) {
+    if (!ids.has(c.id) || !c.jobId)
+      continue;
+    if (deps2.canSpend && !deps2.canSpend(1))
+      break;
+    try {
+      if (d === "direct") {
+        const m = await deps2.api.sendMetrics(c.jobId);
+        if (m?.sent === void 0) {
+          missing++;
+          continue;
+        }
+        c.sentCount = m.sent;
+        c.droppedCount = m.dropped;
+        c.eventCount ??= m.sent;
+      } else if (d === "export") {
+        if (run.config.export?.tee) {
+          const n2 = await deps2.api.resultCount(c.jobId);
+          if (n2 === void 0) {
+            missing++;
+            continue;
+          }
+          c.eventCount = n2;
+          c.sentCount = n2;
+        } else {
+          const m = await deps2.api.exportStats(c.jobId);
+          if (m?.sent === void 0) {
+            missing++;
+            continue;
+          }
+          c.sentCount = m.sent;
+          c.droppedCount = m.dropped;
+          c.eventCount = m.sent;
+        }
+      } else {
+        const n2 = await deps2.api.resultCount(c.jobId);
+        if (n2 === void 0) {
+          missing++;
+          continue;
+        }
+        c.eventCount = n2;
+      }
+    } catch {
+      missing++;
+      continue;
+    }
+    const atLimit = run.config.rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= run.config.rowLimit;
+    c.maybeTruncated = atLimit && rowLimitApplies(run.config);
+    if (atLimit && keptResultsCapCount(run.config))
+      c.countIsMinimum = true;
+    updated++;
+  }
+  return { updated, missing };
 }
 
 // shared/engine/commands.ts
@@ -2830,6 +3044,12 @@ async function applyCommand(input, cmd, deps2) {
       }
       if (n2)
         log(run, now, "info", `Stream Route cleanup requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
+    case "refreshCounts": {
+      const r = await refreshCounts(run, deps2);
+      run.countsRefresh = { at: now, ...r };
+      log(run, now, "info", r.updated || r.missing ? `Refresh counts from Cribl: updated ${r.updated} ${r.updated === 1 ? "chunk" : "chunks"}${r.missing ? `; Cribl no longer has statistics for ${r.missing}` : ""}.` : "Refresh counts from Cribl: nothing to update.");
       break;
     }
     case "deleteCache": {
@@ -3170,128 +3390,6 @@ function scanConfig(config) {
   if (config.alert?.send?.url)
     out.push(...scanText(config.alert.send.url, "Alert URL").filter((f) => f.severity === "secret"));
   return out;
-}
-
-// shared/validate.ts
-function findGapsAndOverlaps(run) {
-  const leaves = leafChunks(run.chunks);
-  const gaps = [];
-  const overlaps = [];
-  let cursor = run.config.earliest;
-  for (const c of leaves) {
-    if (c.earliest > cursor)
-      gaps.push({ from: cursor, to: c.earliest });
-    if (c.earliest < cursor)
-      overlaps.push({ from: c.earliest, to: Math.min(cursor, c.latest) });
-    cursor = Math.max(cursor, c.latest);
-  }
-  if (cursor < run.config.latest)
-    gaps.push({ from: cursor, to: run.config.latest });
-  return { gaps, overlaps };
-}
-var n = (v) => v.toLocaleString();
-function validateRun(run) {
-  const leaves = leafChunks(run.chunks);
-  const checks = [];
-  const { gaps, overlaps } = findGapsAndOverlaps(run);
-  checks.push({
-    id: "coverage",
-    label: "Chunks cover the whole time range",
-    state: gaps.length || overlaps.length ? "fail" : "pass",
-    detail: gaps.length || overlaps.length ? `${gaps.length} ${gaps.length === 1 ? "gap" : "gaps"} and ${overlaps.length} ${overlaps.length === 1 ? "overlap" : "overlaps"} found.` : `${n(leaves.length)} back-to-back windows, no gaps or overlaps.`
-  });
-  const notDone = leaves.filter((c) => c.status !== "completed");
-  checks.push({
-    id: "completed",
-    label: "Every chunk completed",
-    state: notDone.length ? run.status === "running" ? "unknown" : "fail" : "pass",
-    detail: notDone.length ? `${n(notDone.length)} of ${n(leaves.length)} not completed.` : `All ${n(leaves.length)} completed.`
-  });
-  const counted = leaves.filter((c) => c.eventCount !== void 0 || c.sentCount !== void 0);
-  const truncated = leaves.filter((c) => c.maybeTruncated);
-  const minimum = leaves.filter((c) => c.countIsMinimum);
-  const splits = run.chunks.filter((c) => c.status === "split").length;
-  if (!rowLimitApplies(run.config)) {
-    checks.push({
-      id: "row-limit",
-      label: "Row limit",
-      state: minimum.length ? "unknown" : "pass",
-      detail: minimum.length ? `The row limit doesn't cut off what this run writes, but ${n(minimum.length)} ${minimum.length === 1 ? "chunk was" : "chunks were"} counted from results the search job kept (tee=true), which stop at ${n(run.config.rowLimit)}. Those counts are minimums. Turn tee off, or tag the export, for exact counts.` : run.config.delivery === "lake" ? "Does not apply: export to lake writes every event, and the cache is counted directly." : "Does not apply: the export writes every event, and only the results a search job keeps are capped."
-    });
-  } else
-    checks.push({
-      id: "row-limit",
-      label: "No chunk reached the row limit",
-      state: truncated.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
-      detail: truncated.length ? `${n(truncated.length)} ${truncated.length === 1 ? "chunk" : "chunks"} returned ${n(run.config.rowLimit)} events or more and may be incomplete. Re-run with a smaller chunk size${run.config.delivery === "direct" || run.config.delivery === "export" ? "" : " or turn on auto-split"}.` : counted.length < leaves.length ? `Cribl did not report a count for ${n(leaves.length - counted.length)} ${leaves.length - counted.length === 1 ? "chunk" : "chunks"}.` : `All counts are under ${n(run.config.rowLimit)}${splits ? ` (${n(splits)} ${splits === 1 ? "chunk was" : "chunks were"} split automatically)` : ""}.`
-    });
-  if (run.config.delivery === "direct") {
-    const dropped = leaves.reduce((s, c) => s + (c.droppedCount ?? 0), 0);
-    const sent = leaves.reduce((s, c) => s + (c.sentCount ?? 0), 0);
-    const reported = leaves.filter((c) => c.sentCount !== void 0).length;
-    checks.push({
-      id: "dropped",
-      label: "No events dropped by send",
-      state: dropped ? "fail" : reported < leaves.length ? "unknown" : "pass",
-      detail: `${n(sent)} delivered, ${n(dropped)} dropped${reported < leaves.length ? `; ${n(leaves.length - reported)} chunks reported no send metrics` : ""}.`
-    });
-  }
-  if (run.config.delivery === "export" && run.config.export) {
-    const t2 = run.config.export;
-    const dropped = leaves.reduce((s, c2) => s + (c2.droppedCount ?? 0), 0);
-    if (leaves.some((c2) => c2.droppedCount !== void 0)) {
-      checks.push({
-        id: "dropped",
-        label: "No events dropped by export",
-        state: dropped ? "fail" : "pass",
-        detail: `${n(dropped)} dropped${dropped ? ". Cribl drops events that do not fit the dataset (for example wrong field types)." : "."}`
-      });
-    }
-    const c = run.cache;
-    if (t2.tag && c) {
-      const tags = leaves.map((x) => x.cacheTag).filter((x) => !!x);
-      checks.push({
-        id: "duplicates",
-        label: "No duplicate events from retried attempts",
-        state: c.verify !== "completed" ? "unknown" : c.superseded ? "warn" : "pass",
-        detail: c.verify !== "completed" ? "Counted after every chunk finishes." : c.superseded ? `${n(c.superseded)} events in ${t2.datasetId} come from attempts that were retried. To read only the final attempts, use: ${exportCleanQuery(t2.datasetId, run.id, c.supersededTags ?? [], tags)}` : `${n(c.verifyCount ?? 0)} events in ${t2.datasetId}, all from the final attempt of each chunk.`
-      });
-    } else {
-      checks.push({
-        id: "duplicates",
-        label: "No duplicate events from retried attempts",
-        state: leaves.some((x) => (x.tries ?? x.attempts) > 1) ? "warn" : "pass",
-        detail: leaves.some((x) => (x.tries ?? x.attempts) > 1) ? "Some chunks were retried. Without tags, events from a failed attempt cannot be told apart in the dataset." : "No chunk was retried."
-      });
-    }
-  }
-  if (run.config.delivery === "lake" && run.cache) {
-    const c = run.cache;
-    const cached = c.verifyCount;
-    checks.push({
-      id: "cache-vs-sent",
-      label: "Everything in the cache was sent",
-      state: c.send !== "completed" || cached === void 0 || c.sendEvents === void 0 ? "unknown" : c.sendDropped ? "fail" : c.sendEvents === cached ? "pass" : c.sendEvents < cached ? "fail" : "warn",
-      detail: c.send !== "completed" ? "Not sent yet." : `Cache: ${cached === void 0 ? "?" : n(cached)}. Delivered: ${c.sendEvents === void 0 ? "?" : n(c.sendEvents)}. Dropped: ${n(c.sendDropped ?? 0)}.`
-    });
-  }
-  const cc = run.countCheck;
-  checks.push({
-    id: "source-counts",
-    label: "Each chunk's events match the source",
-    state: !run.config.verifyCounts ? "unknown" : !cc || cc.state === "pending" || cc.state === "running" ? "unknown" : cc.state === "failed" ? "warn" : cc.mismatched?.length ? "fail" : cc.unknown ? "warn" : "pass",
-    detail: !run.config.verifyCounts ? "Not checked. Turn on Verify counts against the source in New run to count each chunk at the source and compare." : !cc ? "Runs after the chunks finish." : cc.state === "pending" || cc.state === "running" ? "Counting the source for each chunk\u2026" : cc.state === "failed" ? "The count searches failed, so nothing could be compared." : describeCheck(cc)
-  });
-  const lc = run.lateCheck;
-  if (run.config.lateRecountMinutes || lc) {
-    checks.push({
-      id: "late-data",
-      label: "No data arrived after the chunks ran",
-      state: !lc || lc.state === "pending" || lc.state === "running" ? "unknown" : lc.state === "failed" ? "warn" : lc.grew?.length ? "fail" : "pass",
-      detail: !lc ? `Counted again ${run.config.lateRecountMinutes} minutes after the run finishes.` : lc.state === "pending" ? `Counts each chunk again at ${new Date(lc.dueAt).toISOString().replace("T", " ").slice(0, 16)} UTC.` : lc.state === "running" ? "Counting each chunk again\u2026" : lc.state === "failed" ? "The recount searches failed, so late data could not be checked." : describeLate(lc)
-    });
-  }
-  return checks;
 }
 
 // shared/suggest.ts
@@ -3641,10 +3739,6 @@ function routingFromSpec(r) {
       out.lakeOutputs = lakeOutputs;
     if (r.routeReuse)
       out.reuse = true;
-    if (r.routeDeploy === "manual")
-      out.deploy = "manual";
-    if (r.deployOthers)
-      out.deployOthers = true;
     if (r.routePipeline?.trim() && r.routePipeline.trim() !== "passthru")
       out.pipeline = r.routePipeline.trim();
     return out;
@@ -3864,13 +3958,11 @@ var SPEC_SCHEMA = {
     tee: { type: "boolean", description: "Keep results in Search history too (direct, lake, exports). Default true." },
     sendGroup: { type: "string", description: "direct/lake: Worker Group id (list_worker_groups)." },
     sendUrl: { type: "string", description: "direct/lake: URL of a Cribl HTTP Source instead, e.g. https://10.0.0.5:10200. Not Splunk HEC. Needs the Search Admin role." },
-    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. It commits only the Routes (and Destinations) file and deploys the group, and removes the Route when the run ends. Leave out to let Stream's own Routes decide." },
+    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The app never commits or deploys: the run holds until the user commits and deploys the group in Stream, then starts by itself. When the run ends the app takes out what it added, and the user commits and deploys again to finish. Leave out to let Stream's own Routes decide." },
     routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
     enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
-    routeReuse: { type: "boolean", description: "routeTo: use one reusable Route per Worker Group and Destination set, kept between runs, so later runs start without a Stream deploy. routeCleanup does not apply." },
+    routeReuse: { type: "boolean", description: "routeTo: use one reusable Route per Worker Group and Destination set, kept between runs, so later runs start without another commit and deploy. routeCleanup does not apply." },
     routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination search_splitter_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
-    routeDeploy: { type: "string", enum: ["auto", "manual"], description: "routeTo: auto (default) = the app commits only its files and deploys; manual = the app adds the Route and the run waits until the user commits and deploys in Stream (for change-controlled groups)." },
-    deployOthers: { type: "boolean", description: "routeTo + auto: also deploy when the group has other people's committed, undeployed changes (they go live too). Default false: the app commits and waits for a deploy in Stream. Only with the user's agreement." },
     routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
     manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
     destinations: {
@@ -3884,13 +3976,11 @@ var SPEC_SCHEMA = {
           kind: { type: "string", enum: ["stream", "lake", "search"] },
           group: { type: "string", description: "stream: Worker Group id." },
           url: { type: "string", description: "stream: URL of a Cribl HTTP Source instead." },
-          routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. It commits only the Routes (and Destinations) file and deploys the group, and removes the Route when the run ends. Leave out to let Stream's own Routes decide." },
+          routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The app never commits or deploys: the run holds until the user commits and deploys the group in Stream, then starts by itself. When the run ends the app takes out what it added, and the user commits and deploys again to finish. Leave out to let Stream's own Routes decide." },
           routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
           enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
-          routeReuse: { type: "boolean", description: "routeTo: use one reusable Route per Worker Group and Destination set, kept between runs, so later runs start without a Stream deploy. routeCleanup does not apply." },
+          routeReuse: { type: "boolean", description: "routeTo: use one reusable Route per Worker Group and Destination set, kept between runs, so later runs start without another commit and deploy. routeCleanup does not apply." },
           routeToLake: { type: "array", maxItems: 5, items: { type: "object", required: ["dataset"], properties: { dataset: { type: "string" }, createDataset: { type: "boolean" }, retentionDays: { type: "number" }, lakeVersion: { type: "string", enum: ["v1", "v2"] } } }, description: "Route the events into Cribl Lake datasets through Stream: the run creates a Cribl Lake Destination search_splitter_lake_<dataset> for each (and the dataset first if createDataset), and routes to it alongside any routeTo. Lakehouse: route to an existing cribl_search_engine Destination with routeTo." },
-          routeDeploy: { type: "string", enum: ["auto", "manual"], description: "routeTo: auto (default) = the app commits only its files and deploys; manual = the app adds the Route and the run waits until the user commits and deploys in Stream (for change-controlled groups)." },
-          deployOthers: { type: "boolean", description: "routeTo + auto: also deploy when the group has other people's committed, undeployed changes (they go live too). Default false: the app commits and waits for a deploy in Stream. Only with the user's agreement." },
           routePipeline: { type: "string", description: "routeTo: Pipeline id in the Worker Group (pipelines from list_stream_destinations) the Route sends through. Default passthru (events unchanged). Part of a reusable Route's identity." },
           manualRouting: { type: "boolean", description: "The user sets up Stream; the events still carry sc_route so a Route can match them." },
           dataset: { type: "string", description: "lake/search: dataset id." },
@@ -4437,7 +4527,13 @@ var AGENT_TOOLS = [
         time: { elapsed: mins(st.elapsedMs), left: mins(st.etaMs), total: mins(st.totalMs) },
         cache: run.cache ? { verify: run.cache.verify, send: run.cache.send, events: run.cache.verifyCount, error: run.cache.error } : void 0,
         failures: failureGroups(run).map((g) => ({ reason: g.reason, chunks: g.chunks.length })),
-        validation: validateRun(run).map((c) => ({ check: c.label, state: c.state, detail: c.detail })),
+        validation: validateRun(run).map((c) => ({ check: c.label, state: c.optional ? "off" : c.state, detail: c.detail })),
+        verdict: (() => {
+          const v = runVerdict(run);
+          const review = chunkVerdicts(run).filter((c) => c.verdict === "review").slice(0, 20).map((c) => ({ chunk: c.id, reasons: c.reasons }));
+          const refresh = refreshableChunks(run).length;
+          return { result: v.verdict, title: v.title, chunksVerified: `${v.verified} of ${v.total}`, chunksNeedingReview: review.length ? review : void 0, chunksWithoutCounts: refresh || void 0 };
+        })(),
         countCheck: run.countCheck ? { state: run.countCheck.state, mismatchedChunks: run.countCheck.mismatched, missing: run.countCheck.missing, extra: run.countCheck.extra } : void 0,
         startsAt: run.startAt && run.startAt > now ? new Date(run.startAt).toISOString() : void 0,
         throttled: run.throttle ? `Launching at most ${run.throttle.limit} at a time after Cribl throttled searches.` : void 0,
@@ -4502,8 +4598,8 @@ var AGENT_TOOLS = [
         criblHttpSource: checkCriblHttp(input),
         destinations: pickableOutputs(outputs),
         pipelines,
-        // uncommitted: files with someone's uncommitted edits (an auto commit of pipelines/route.yml/outputs.yml stops if they are listed).
-        // undeployed: committed changes a deploy would make live too (auto mode then waits for a deploy in Stream unless deployOthers).
+        // uncommitted: files with someone's uncommitted edits (the user's commit of the run's files would include them).
+        // undeployed: committed changes the user's deploy would make live too.
         preflight
       });
     }
