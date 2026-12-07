@@ -1372,7 +1372,7 @@ var NOTIFY_TYPES = {
   bulletin_message: "System Messages"
 };
 var SYSTEM_MESSAGES_TARGET = "system_notifications";
-var ALERT_MESSAGE = "Search Splitter: {{resultSet}}";
+var ALERT_MESSAGE = "Search Splitter: {{resultSet[0].message}}";
 var ALERT_SUBJECT = "Search Splitter";
 function fnv(s) {
   let h = 2166136261;
@@ -1475,11 +1475,9 @@ function alertNotification(t, alert) {
     disabled: false,
     conf: { savedQueryId, triggerType: "resultsCount", triggerComparator: ">", triggerCount: 0, message },
     targets: [t.id],
-    // includeResults: Cribl Search renders the full {{resultSet}} only with "Include search results"
-    // on, and newer Leaders refuse the notification without it (Notifications.ts). Email then also
-    // gets the alert rows as an inline table.
+    // includeResults off: the message names one field, so no result table is attached or inlined.
     targetConfigs: [
-      t.type === "smtp" ? { id: t.id, conf: { includeResults: true, emailRecipient: { to }, subject: ALERT_SUBJECT, body: message } } : { id: t.id, conf: { includeResults: true } }
+      t.type === "smtp" ? { id: t.id, conf: { includeResults: false, emailRecipient: { to }, subject: ALERT_SUBJECT, body: message } } : { id: t.id, conf: { includeResults: false } }
     ]
   };
 }
