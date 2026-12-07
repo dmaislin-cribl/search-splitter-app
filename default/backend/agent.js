@@ -1127,7 +1127,7 @@ function validateSendTarget(target) {
   const r = target.routing;
   if (r?.mode === "route") {
     if (!r.outputs.length)
-      return `Choose at least one Stream Destination, or choose "I'll set up Stream myself".`;
+      return `Choose at least one Stream Destination or add a Cribl Lake dataset, or choose "I'll set up Stream myself".`;
     if (r.outputs.length > MAX_ROUTED_OUTPUTS)
       return `Choose at most ${MAX_ROUTED_OUTPUTS} Stream Destinations.`;
     if (new Set(r.outputs).size !== r.outputs.length)
@@ -1406,6 +1406,10 @@ function runDestinations(config) {
     return config.lake.destinations;
   return config.send ? [{ id: "d1", kind: "stream", send: config.send }] : [];
 }
+function routedText(outputs, plans = []) {
+  const ds = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
+  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds(o)}` : o).join(", ");
+}
 function describeDestination(d) {
   if (d.kind === "stream") {
     const s = d.send;
@@ -1414,7 +1418,7 @@ function describeDestination(d) {
     if (s.group === CUSTOM_URL_GROUP)
       return `Stream URL ${s.url ?? ""}`;
     const r = s.routing;
-    return `Stream group ${s.group || "default"}${r?.mode === "route" && r.outputs.length ? `, routed to ${r.outputs.join(", ")}` : ""}`;
+    return `Stream group ${s.group || "default"}${r?.mode === "route" && r.outputs.length ? `, routed to ${routedText(r.outputs, r.lakeOutputs)}` : ""}`;
   }
   return `${DEST_KIND_LABEL[d.kind]} ${d.export?.datasetId ?? ""}`;
 }
@@ -1472,6 +1476,14 @@ function validateDestinations(dests) {
 }
 
 // shared/notify.ts
+function alertEvents(alert) {
+  if (!alert)
+    return [];
+  if (alert.events)
+    return ALERT_EVENT_ORDER.filter((e) => alert.events.includes(e));
+  return alert.on === "always" ? ["failure", "success"] : ["failure"];
+}
+var ALERT_EVENT_ORDER = ["failure", "cache_ready", "success"];
 var NOTIFY_TYPES = {
   webhook: "Webhook",
   slack: "Slack",
@@ -1909,7 +1921,7 @@ function startAdvice(p) {
   const newSearches = p.runs * p.concurrency;
   const peak = p.active.searches + newSearches;
   const lines = [];
-  const cap = `${capacity} searches at a time (${capacityFrom === "usage group" ? "your Usage Group limit" : "Settings' most chunks at a time; the app could not read your Usage Group's limit"})`;
+  const cap = `${capacity} searches at a time (${capacityFrom === "usage group" ? "your Usage Group limit" : "Settings' most parallel searches at a time; the app could not read your Usage Group's limit"})`;
   if (p.active.runs)
     lines.push(`${p.active.runs} ${p.active.runs === 1 ? "run is" : "runs are"} already using about ${p.active.searches} ${p.active.searches === 1 ? "search" : "searches"} at a time.`);
   if (peak <= capacity) {
@@ -1927,7 +1939,7 @@ function startAdvice(p) {
     lines.push(`About ${fitTogether} of these runs fit at a time. Staggered starts spread the load; back to back is gentlest.`);
     return { mode: "staggered", staggerMinutes: 15, peak, capacity, capacityFrom, lines };
   }
-  lines.push(p.runs > 1 ? "Run them back to back." : "Start it after the current runs finish, or lower its chunks at a time.");
+  lines.push(p.runs > 1 ? "Run them back to back." : "Start it after the current runs finish, or lower its parallel searches at a time.");
   return { mode: "sequential", peak, capacity, capacityFrom, lines };
 }
 async function searchCapacity(api, user) {
@@ -1969,7 +1981,7 @@ function validateConfig(config, settings) {
     errors.push(`This would create ${n2.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
   }
   if (!(config.concurrency >= 1 && config.concurrency <= settings.maxConcurrency)) {
-    errors.push(`Run between 1 and ${settings.maxConcurrency} chunks at a time.`);
+    errors.push(`Run between 1 and ${settings.maxConcurrency} parallel searches at a time.`);
   }
   for (const f of config.extraFields) {
     const e = validateExtraField(f);
@@ -2295,7 +2307,7 @@ function summarize(run) {
     target: deliveryTarget(run.config),
     query: run.config.query.slice(0, 2e3),
     finishedAt: run.finishedAt,
-    alertOn: run.config.alert?.on,
+    alertOn: run.config.alert ? alertEvents(run.config.alert) : void 0,
     after: run.after,
     part: run.part,
     concurrency: run.throttle?.limit ?? run.config.concurrency,
@@ -2555,6 +2567,81 @@ function describeLate(lc) {
   return `${grew.toLocaleString()} of ${(lc.checked ?? 0).toLocaleString()} chunks gained ${(lc.lateEvents ?? 0).toLocaleString()} events after the run counted them (data that arrived late). The run did not deliver those events.`;
 }
 
+// shared/stats.ts
+var median = (xs) => {
+  if (!xs.length)
+    return void 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+function chunkEvents(c) {
+  return c.sentCount ?? c.eventCount;
+}
+function runStats(run, now) {
+  const leaves = leafChunks(run.chunks);
+  const by = (s) => leaves.filter((c) => s.includes(c.status)).length;
+  const completed = by(["completed"]);
+  const running = by(["running", "launching"]);
+  const pending = by(["pending"]);
+  const failed = by(["failed"]);
+  const canceled = by(["canceled"]);
+  const total = leaves.length;
+  let events = run.cache?.sendEvents ?? run.cache?.verifyCount;
+  if (events === void 0) {
+    for (const c of leaves) {
+      const n2 = chunkEvents(c);
+      if (n2 !== void 0)
+        events = (events ?? 0) + n2;
+    }
+  }
+  const start = run.startedAt ?? run.createdAt;
+  const end = run.finishedAt ?? now;
+  const elapsedMs = Math.max(0, end - start);
+  const durations = leaves.filter((c) => c.status === "completed" && c.startedAt && c.completedAt).map((c) => c.completedAt - c.startedAt);
+  const typicalChunkMs = median(durations);
+  let etaMs;
+  const remaining = running + pending;
+  if ((run.status === "running" || run.status === "paused") && remaining > 0 && typicalChunkMs !== void 0) {
+    const slots = Math.max(1, run.config.concurrency);
+    const waves = Math.ceil(pending / slots);
+    etaMs = Math.round(waves * typicalChunkMs + (running ? typicalChunkMs / 2 : 0));
+  }
+  if (etaMs === void 0 && (run.status === "running" || run.status === "paused") && run.estimate?.totalSeconds !== void 0 && total > 0) {
+    etaMs = Math.round(run.estimate.totalSeconds * 1e3 * (remaining / total));
+  }
+  const workingMs = run.status === "paused" && run.pausedAt ? Math.max(0, run.pausedAt - start) : elapsedMs;
+  const totalMs = etaMs !== void 0 ? workingMs + etaMs : run.finishedAt ? elapsedMs : run.estimate?.totalSeconds !== void 0 ? run.estimate.totalSeconds * 1e3 : void 0;
+  return {
+    total,
+    completed,
+    running,
+    pending,
+    failed,
+    canceled,
+    retried: leaves.filter((c) => (c.tries ?? c.attempts) > 1).length,
+    truncated: leaves.filter((c) => c.maybeTruncated).length,
+    fraction: total ? completed / total : 0,
+    events,
+    eventsPerMinute: events !== void 0 && elapsedMs > 3e4 ? Math.round(events / elapsedMs * 6e4) : void 0,
+    typicalChunkMs,
+    etaMs,
+    totalMs,
+    elapsedMs
+  };
+}
+function failureGroups(run) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const c of leafChunks(run.chunks)) {
+    if (c.status !== "failed")
+      continue;
+    const reason = (c.error ?? "Unknown error").replace(/^Attempt \d+ failed: /, "").replace(/ Retrying\.$/, "").replace(/\b\d{10,}\.[A-Za-z0-9]+\b/g, "<job>").trim();
+    const key = reason.length > 160 ? `${reason.slice(0, 159)}\u2026` : reason;
+    groups.set(key, [...groups.get(key) ?? [], c.id]);
+  }
+  return [...groups.entries()].map(([reason, chunks]) => ({ reason, chunks })).sort((a, b) => b.chunks.length - a.chunks.length);
+}
+
 // shared/engine/stream.ts
 var CLEANUP_WATCH_MS = 24 * 36e5;
 function watchCleanup(s, now, checkNow = false) {
@@ -2708,7 +2795,8 @@ function validateRun(run) {
       id: "cache-vs-sent",
       label: "Everything in the cache was sent",
       state: c.send !== "completed" || cached === void 0 || c.sendEvents === void 0 ? "unknown" : c.sendDropped ? "fail" : c.sendEvents === cached ? "pass" : c.sendEvents < cached ? "fail" : "warn",
-      detail: c.send !== "completed" ? "Not sent yet." : `Cache: ${cached === void 0 ? "?" : n(cached)}. Delivered: ${c.sendEvents === void 0 ? "?" : n(c.sendEvents)}. Dropped: ${n(c.sendDropped ?? 0)}.`
+      waiting: c.send !== "completed" && c.send !== "failed",
+      detail: c.send !== "completed" ? run.status === "waiting_to_send" && !c.sendRequested ? `Waiting for you: the cache is complete and checked, and nothing is delivered until you choose ${run.config.lake?.destinations?.length ? "Deliver" : "Send to Stream"} at the top of the run.` : c.send === "running" || c.sendRequested ? "Delivering now. Checked when delivery finishes." : c.send === "failed" ? "Delivery failed. See the Lake cache card on the Chunks tab." : "Checked after the cache is delivered." : `Cache: ${cached === void 0 ? "?" : n(cached)}. Delivered: ${c.sendEvents === void 0 ? "?" : n(c.sendEvents)}. Dropped: ${n(c.sendDropped ?? 0)}.`
     });
   }
   const cc = run.countCheck;
@@ -3187,81 +3275,6 @@ function configFromTemplate(t2, p) {
   };
 }
 
-// shared/stats.ts
-var median = (xs) => {
-  if (!xs.length)
-    return void 0;
-  const s = [...xs].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
-};
-function chunkEvents(c) {
-  return c.sentCount ?? c.eventCount;
-}
-function runStats(run, now) {
-  const leaves = leafChunks(run.chunks);
-  const by = (s) => leaves.filter((c) => s.includes(c.status)).length;
-  const completed = by(["completed"]);
-  const running = by(["running", "launching"]);
-  const pending = by(["pending"]);
-  const failed = by(["failed"]);
-  const canceled = by(["canceled"]);
-  const total = leaves.length;
-  let events = run.cache?.sendEvents ?? run.cache?.verifyCount;
-  if (events === void 0) {
-    for (const c of leaves) {
-      const n2 = chunkEvents(c);
-      if (n2 !== void 0)
-        events = (events ?? 0) + n2;
-    }
-  }
-  const start = run.startedAt ?? run.createdAt;
-  const end = run.finishedAt ?? now;
-  const elapsedMs = Math.max(0, end - start);
-  const durations = leaves.filter((c) => c.status === "completed" && c.startedAt && c.completedAt).map((c) => c.completedAt - c.startedAt);
-  const typicalChunkMs = median(durations);
-  let etaMs;
-  const remaining = running + pending;
-  if ((run.status === "running" || run.status === "paused") && remaining > 0 && typicalChunkMs !== void 0) {
-    const slots = Math.max(1, run.config.concurrency);
-    const waves = Math.ceil(pending / slots);
-    etaMs = Math.round(waves * typicalChunkMs + (running ? typicalChunkMs / 2 : 0));
-  }
-  if (etaMs === void 0 && (run.status === "running" || run.status === "paused") && run.estimate?.totalSeconds !== void 0 && total > 0) {
-    etaMs = Math.round(run.estimate.totalSeconds * 1e3 * (remaining / total));
-  }
-  const workingMs = run.status === "paused" && run.pausedAt ? Math.max(0, run.pausedAt - start) : elapsedMs;
-  const totalMs = etaMs !== void 0 ? workingMs + etaMs : run.finishedAt ? elapsedMs : run.estimate?.totalSeconds !== void 0 ? run.estimate.totalSeconds * 1e3 : void 0;
-  return {
-    total,
-    completed,
-    running,
-    pending,
-    failed,
-    canceled,
-    retried: leaves.filter((c) => (c.tries ?? c.attempts) > 1).length,
-    truncated: leaves.filter((c) => c.maybeTruncated).length,
-    fraction: total ? completed / total : 0,
-    events,
-    eventsPerMinute: events !== void 0 && elapsedMs > 3e4 ? Math.round(events / elapsedMs * 6e4) : void 0,
-    typicalChunkMs,
-    etaMs,
-    totalMs,
-    elapsedMs
-  };
-}
-function failureGroups(run) {
-  const groups = /* @__PURE__ */ new Map();
-  for (const c of leafChunks(run.chunks)) {
-    if (c.status !== "failed")
-      continue;
-    const reason = (c.error ?? "Unknown error").replace(/^Attempt \d+ failed: /, "").replace(/ Retrying\.$/, "").replace(/\b\d{10,}\.[A-Za-z0-9]+\b/g, "<job>").trim();
-    const key = reason.length > 160 ? `${reason.slice(0, 159)}\u2026` : reason;
-    groups.set(key, [...groups.get(key) ?? [], c.id]);
-  }
-  return [...groups.entries()].map(([reason, chunks]) => ({ reason, chunks })).sort((a, b) => b.chunks.length - a.chunks.length);
-}
-
 // shared/report.ts
 var TAG_PLACEHOLDER = "<attempt tag>";
 function chunkQueries(config, runId, chunks, limit = 500) {
@@ -3633,7 +3646,7 @@ function approachAdvice(input) {
       out.push({
         id: "use-send",
         title: "This is big enough to move through Stream instead",
-        why: `The run exports ${size}. Every export is written by the Cribl Search coordinator, one node, so past a few chunks at a time they queue behind it. send runs on the executors in parallel, but this query ends with ${gathers.join(", ")}, which gathers events on the coordinator anyway. Remove ${gathers.length === 1 ? "it" : "them"} (or do that work in Stream), then choose Direct to Stream.`,
+        why: `The run exports ${size}. Every export is written by the Cribl Search coordinator, one node, so past a few parallel searches at a time they queue behind it. send runs on the executors in parallel, but this query ends with ${gathers.join(", ")}, which gathers events on the coordinator anyway. Remove ${gathers.length === 1 ? "it" : "them"} (or do that work in Stream), then choose Direct to Stream.`,
         gains: [],
         costs
       });
@@ -3641,8 +3654,8 @@ function approachAdvice(input) {
       out.push({
         id: "use-send",
         title: "Direct to Stream should move this faster",
-        why: `The run exports ${size} to ${target}. Every export is written by the Cribl Search coordinator, a single node, so with several chunks at a time they queue behind it and adding chunks stops helping. Direct to Stream uses send, which runs on every executor in parallel, and the Stream Worker Group then writes the events wherever its routes say.`,
-        gains: ["Delivery is spread over the executors instead of one coordinator, so more chunks at a time keep helping.", "Stream can transform, route and fan the events out before they land."],
+        why: `The run exports ${size} to ${target}. Every export is written by the Cribl Search coordinator, a single node, so with several parallel searches at a time they queue behind it and adding chunks stops helping. Direct to Stream uses send, which runs on every executor in parallel, and the Stream Worker Group then writes the events wherever its routes say.`,
+        gains: ["Delivery is spread over the executors instead of one coordinator, so more parallel searches at a time keep helping.", "Stream can transform, route and fan the events out before they land."],
         costs,
         action: { kind: "use-send", label: "Use Direct to Stream" }
       });
@@ -3664,8 +3677,8 @@ function approachAdvice(input) {
   if (writes && !input.tuneConcurrency && input.concurrency >= 3) {
     out.push({
       id: "tune-on",
-      title: "Let the run find the best number of chunks at a time",
-      why: `With ${input.concurrency} chunks at a time, the searches may share the coordinator (exports) or a busy source, and more at once can be slower than fewer. Throughput tuning starts at about half, adds one at a time while events per minute rise, and steps back when they stop.`,
+      title: "Let the run find the best number of parallel searches at a time",
+      why: `With ${input.concurrency} parallel searches at a time, the searches may share the coordinator (exports) or a busy source, and more at once can be slower than fewer. Throughput tuning starts at about half, adds one at a time while events per minute rise, and steps back when they stop.`,
       gains: [`Never more than your ${input.concurrency}; less load on Cribl Search when more would not help.`],
       costs: ["The first few minutes run fewer chunks while it measures."],
       action: { kind: "tune-on", label: "Turn on throughput tuning" }
@@ -3729,7 +3742,7 @@ function recommendEngineSize(input) {
   const size = ENGINE_SIZES.find((s) => ENGINE_GB_PER_DAY[s] >= need) ?? "2xlarge";
   const overLargest = ENGINE_GB_PER_DAY["2xlarge"] < need;
   reasons.push(
-    overLargest ? `That is more than a 2X-Large engine takes (${ENGINE_SIZE_INFO["2xlarge"].perDay} a day). Run fewer chunks at a time so it takes longer, split the range, or ask Cribl about a larger engine.` : `${ENGINE_SIZE_INFO[size].label} takes up to ${ENGINE_SIZE_INFO[size].perDay} a day, leaving 25% headroom for bursts and searches.`
+    overLargest ? `That is more than a 2X-Large engine takes (${ENGINE_SIZE_INFO["2xlarge"].perDay} a day). Run fewer parallel searches at a time so it takes longer, split the range, or ask Cribl about a larger engine.` : `${ENGINE_SIZE_INFO[size].label} takes up to ${ENGINE_SIZE_INFO[size].perDay} a day, leaving 25% headroom for bursts and searches.`
   );
   return { size, loadGbPerDay: load, overLargest, reasons };
 }
@@ -3845,8 +3858,9 @@ function configFromSpec(spec, settings, opts) {
   const lakeVersion = spec.lakeVersion ?? "v2";
   const retention = spec.retentionDays ?? 30;
   const suffix = spec.datasetSuffix ?? true;
-  const alert = spec.alert && spec.alert !== "off" ? {
-    on: spec.alert,
+  const alertEvs = spec.alertEvents?.length ? ["failure", "cache_ready", "success"].filter((e) => spec.alertEvents.includes(e) && (e !== "cache_ready" || delivery === "lake")) : spec.alert === "always" ? ["failure", "success"] : spec.alert === "failure" ? ["failure"] : [];
+  const alert = alertEvs.length ? {
+    events: alertEvs,
     ...spec.alertTargets?.length ? { notify: spec.alertTargets.filter((t2) => t2?.id).map((t2) => ({ id: String(t2.id), ...t2.type ? { type: String(t2.type) } : {}, ...t2.to ? { to: String(t2.to) } : {} })) } : {},
     ...spec.alertUrl ? { send: { group: CUSTOM_URL_GROUP, url: spec.alertUrl.trim() } } : spec.alertGroup ? { send: { group: spec.alertGroup } } : {}
   } : void 0;
@@ -3895,6 +3909,7 @@ function configFromSpec(spec, settings, opts) {
     tuneConcurrency: (spec.tuneConcurrency ?? true) || void 0,
     launchGapSeconds: (spec.launchGapSeconds ?? DEFAULT_LAUNCH_GAP_SECONDS) || void 0,
     alert,
+    stageMessages: spec.stageMessages ?? true,
     verifyCounts: spec.verifyCounts || void 0,
     lateRecountMinutes: spec.lateRecountMinutes || void 0
   };
@@ -3952,7 +3967,7 @@ function configSummary(c) {
     adaptive: !!c.adaptive,
     stallMinutes: c.stallMinutes ?? 0,
     tuneConcurrency: !!c.tuneConcurrency,
-    alert: c.alert?.on ?? "off",
+    alertEvents: alertEvents(c.alert),
     alertTargets: c.alert?.notify?.map((t2) => t2.id),
     verifyCounts: !!c.verifyCounts,
     lateRecountMinutes: c.lateRecountMinutes ?? 0
@@ -3970,7 +3985,7 @@ var SPEC_SCHEMA = {
     delivery: { type: "string", enum: SPEC_DELIVERIES, description: "search (results stay in Search), direct (send each chunk to Stream), lake (stage in Lake, verify, then deliver to one or more destinations), export-lake, export-search (write to a dataset you keep)." },
     chunk: { type: "string", description: "15m, 1h, 1d, 1w. Leave out to use the recommended size." },
     targetEvents: { type: "number", description: "Size chunks for about this many events each instead." },
-    concurrency: { type: "number", description: "Chunks at a time." },
+    concurrency: { type: "number", description: "Parallel searches at a time." },
     order: { type: "string", enum: ["oldest", "newest"] },
     tee: { type: "boolean", description: "Keep results in Search history too (direct, lake, exports). Default true." },
     sendGroup: { type: "string", description: "direct/lake: Worker Group id (list_worker_groups)." },
@@ -4029,7 +4044,9 @@ var SPEC_SCHEMA = {
     launchGapSeconds: { type: "number", description: "Start chunks at least this many seconds apart. Default 10." },
     extraFields: { type: "array", items: { type: "object", properties: { name: { type: "string" }, value: { type: "string" } } } },
     tags: { type: "array", items: { type: "string" }, description: "Tags written to ss_tags; tokens {YYmmddHH} {YYYYmmdd} {run}." },
-    alert: { type: "string", enum: ["off", "failure", "always"] },
+    alert: { type: "string", enum: ["off", "failure", "always"], description: "Older form of alertEvents." },
+    stageMessages: { type: "boolean", description: "Post a short Cribl System Message (the bell) at each stage: started, on hold in Stream, ready to deliver, delivering, finished or failed. Default true." },
+    alertEvents: { type: "array", items: { type: "string", enum: ["failure", "success", "cache_ready"] }, description: "What to alert on, any combination: failure (fails or finishes with errors), success (finishes with no errors; lake: delivered to the destinations), cache_ready (lake only: the cache is complete and checked, before delivery). Empty = no alert." },
     verifyCounts: { type: "boolean", description: "After the run, count what the query matches in each chunk and compare with what was delivered (exact per chunk for Lake and tagged exports). One extra count search per chunk. Lake runs check before Send." },
     lateRecountMinutes: { type: "integer", minimum: 0, maximum: 10080, description: "Minutes after the run finishes to count each chunk again and report chunks that gained events (late data). Reports only; nothing is resent. 0 = off." },
     alertTargets: {
@@ -4504,7 +4521,7 @@ var AGENT_TOOLS = [
         ],
         workflow: "plan_run first (errors, estimate, recommended chunk size, approval needs, overlaps), show the plan, then start_run with plan_run's startRunArgs. Every change returns needs_confirmation first; repeat the call with confirm: true only after the user agrees.",
         limits: { maxChunksPerRun: s.maxChunks, maxConcurrency: s.maxConcurrency, approvalAboveTB: s.approvalBytes / 1e12 || "off", approvalAboveSearchHours: s.approvalSearchHours || "off" },
-        startingManyRuns: "Several runs at once (split parts, or a batch the user asks for) can overload Cribl Search. plan_run's startAdvice compares the searches they would run at once with the Usage Group's concurrent-search limit and recommends a startMode: sequential (back to back, cascade), staggered (starts staggerMinutes apart) or parallel (all at once, when it fits). For a batch of separate runs use startAfterRunId to cascade or startDelayMinutes to stagger. For schedules due at the same time, set jitterMinutes. The engine also slows down on its own when Cribl throttles, tunes chunks at a time to throughput (tuneConcurrency, default on), starts chunks launchGapSeconds apart, and restarts chunks whose search makes no progress for stallMinutes. Exports always go through the Search coordinator; for the fastest bulk move suggest Direct to Stream (send runs on the executors) unless the query sorts, summarizes, joins or limits first.",
+        startingManyRuns: "Several runs at once (split parts, or a batch the user asks for) can overload Cribl Search. plan_run's startAdvice compares the searches they would run at once with the Usage Group's concurrent-search limit and recommends a startMode: sequential (back to back, cascade), staggered (starts staggerMinutes apart) or parallel (all at once, when it fits). For a batch of separate runs use startAfterRunId to cascade or startDelayMinutes to stagger. For schedules due at the same time, set jitterMinutes. The engine also slows down on its own when Cribl throttles, tunes parallel searches at a time to throughput (tuneConcurrency, default on), starts chunks launchGapSeconds apart, and restarts chunks whose search makes no progress for stallMinutes. Exports always go through the Search coordinator; for the fastest bulk move suggest Direct to Stream (send runs on the executors) unless the query sorts, summarizes, joins or limits first.",
         notAvailableToAI: "Deleting runs, datasets, caches or schedules, changing Usage Group results limits, and moving runs between engines. Point the user to Runs, Datasets, Schedules or New run \u2192 Results limit in the app.",
         tools: AGENT_TOOLS.map((t2) => `${t2.name}${t2.readOnly ? "" : " (asks to confirm)"}: ${t2.title}`)
       });
@@ -4554,7 +4571,7 @@ var AGENT_TOOLS = [
         countCheck: run.countCheck ? { state: run.countCheck.state, mismatchedChunks: run.countCheck.mismatched, missing: run.countCheck.missing, extra: run.countCheck.extra } : void 0,
         startsAt: run.startAt && run.startAt > now ? new Date(run.startAt).toISOString() : void 0,
         throttled: run.throttle ? `Launching at most ${run.throttle.limit} at a time after Cribl throttled searches.` : void 0,
-        throughputTuning: run.flow ? `Running ${run.flow.limit} of up to ${run.config.concurrency} chunks at a time${run.flow.holdUntil ? " (held after more chunks stopped helping)" : ""}. Events per minute measured: ${Object.entries(run.flow.rates).map(([l, r]) => `${l} at a time ${Math.round(r)}`).join(", ") || "none yet"}.` : void 0,
+        throughputTuning: run.flow ? `Running ${run.flow.limit} of up to ${run.config.concurrency} parallel searches at a time${run.flow.holdUntil ? " (held after more chunks stopped helping)" : ""}. Events per minute measured: ${Object.entries(run.flow.rates).map(([l, r]) => `${l} at a time ${Math.round(r)}`).join(", ") || "none yet"}.` : void 0,
         stalledChunks: run.chunks.filter((c) => c.stalls).length || void 0,
         log: run.log.slice(-10).map((l) => `${new Date(l.at).toISOString()} ${l.level}: ${l.message}`),
         report: args.report ? runReport(run, now) : void 0
@@ -4814,7 +4831,7 @@ var AGENT_TOOLS = [
   ...COMMAND_TOOLS.map(commandTool),
   {
     name: "resize_run",
-    title: "Change chunk size or chunks at a time",
+    title: "Change chunk size or parallel searches at a time",
     description: "Re-plan the chunks that have not started (the run must be paused to change the size), and/or change how many run at a time (any time). Finished and running chunks are unchanged. Give chunk (e.g. 30m) or targetEvents (sized from what finished chunks returned), and/or concurrency.",
     readOnly: false,
     inputSchema: { type: "object", required: ["runId"], properties: { runId: { type: "string" }, chunk: { type: "string" }, targetEvents: { type: "number" }, concurrency: { type: "number" } } },
@@ -4829,7 +4846,7 @@ var AGENT_TOOLS = [
       const lines = [];
       if (args.chunk || args.targetEvents) {
         if (run.status !== "paused")
-          return fail("Pause the run first (pause_run) to change the chunk size. Chunks at a time can change any time.");
+          return fail("Pause the run first (pause_run) to change the chunk size. Parallel searches at a time can change any time.");
         if (!unstarted.length)
           return fail("No chunks are left to re-plan.");
         let size = parseChunk(str(args.chunk));
@@ -4853,9 +4870,9 @@ var AGENT_TOOLS = [
       if (typeof args.concurrency === "number") {
         const n2 = Math.round(args.concurrency);
         if (!(n2 >= 1 && n2 <= settings.maxConcurrency))
-          return fail(`Chunks at a time must be 1 to ${settings.maxConcurrency}.`);
+          return fail(`Parallel searches at a time must be 1 to ${settings.maxConcurrency}.`);
         extra.concurrency = n2;
-        lines.push(`Run ${n2} chunks at a time (now ${run.config.concurrency}).`);
+        lines.push(`Run ${n2} parallel searches at a time (now ${run.config.concurrency}).`);
       }
       if (!lines.length)
         return fail("Give chunk, targetEvents or concurrency.");
