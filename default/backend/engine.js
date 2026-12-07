@@ -693,14 +693,34 @@ var CriblApi = class {
    * Creates a Lake dataset. `searchVersion` sets `searchConfig.searchVersion`; leaving it out lets
    * Cribl pick its default (v1). Cribl answers 403 to v2 when Search v2 is not licensed or enabled.
    */
-  async createDataset(lakeId, id, retentionDays, description, searchVersion) {
-    const res = await this.call(this.datasets(lakeId), {
+  async createDataset(lakeId, id, retentionDays, description, searchVersion, layout) {
+    return (await this.createLakeDataset(lakeId, id, retentionDays, description, searchVersion, layout)).created;
+  }
+  /**
+   * createDataset, saying whether Cribl took the layout. `layout` adds `format` and `acceleratedFields`
+   * (Lake Partitions). When Cribl answers 400 to a body with a layout, the dataset is created again
+   * without it, so the run still goes ahead, and `layoutRefused` carries Cribl's reason.
+   */
+  async createLakeDataset(lakeId, id, retentionDays, description, searchVersion, layout) {
+    const extras = {};
+    if (layout?.format)
+      extras.format = layout.format;
+    if (layout?.partitions?.length)
+      extras.acceleratedFields = layout.partitions.slice(0, 3);
+    const post = (withLayout) => this.call(this.datasets(lakeId), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, retentionPeriodInDays: retentionDays, description, ...searchVersion ? { searchConfig: { searchVersion } } : {} })
+      body: JSON.stringify({ id, retentionPeriodInDays: retentionDays, description, ...searchVersion ? { searchConfig: { searchVersion } } : {}, ...withLayout ? extras : {} })
     });
+    let res = await post(true);
+    let layoutRefused;
+    if (res.status === 400 && Object.keys(extras).length) {
+      layoutRefused = (await res.text().catch(() => "")).slice(0, 300) || "HTTP 400";
+      res = await post(false);
+    }
+    const done = (created) => ({ created, ...layoutRefused ? { layoutRefused } : {} });
     if (res.status === 409)
-      return false;
+      return done(false);
     if (res.status === 403 && searchVersion === "v2") {
       const body = await res.text().catch(() => "");
       if (/v2|licen/i.test(body)) {
@@ -710,7 +730,7 @@ var CriblApi = class {
     }
     if (!res.ok)
       return toError(res);
-    return true;
+    return done(true);
   }
   async deleteDataset(lakeId, id) {
     const res = await this.call(this.datasets(lakeId, `/${encodeURIComponent(id)}`), { method: "DELETE" });
@@ -819,7 +839,9 @@ var CriblApi = class {
         lakehouse: !!type && LAKEHOUSE_TYPES.test(type),
         migratable: !!type && MIGRATABLE_TYPES.test(type),
         intelligenceEnabled: typeof d.intelligenceEnabled === "boolean" ? d.intelligenceEnabled : void 0,
-        engine: typeof d.engine === "string" ? d.engine : void 0
+        engine: typeof d.engine === "string" ? d.engine : void 0,
+        path: typeof d.path === "string" && d.path ? d.path : void 0,
+        bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0
       };
     }).sort((a, b) => a.id.localeCompare(b.id));
   }
@@ -1188,6 +1210,9 @@ function validateSendTarget(target) {
         return `The Lake Destination for ${l.datasetId} is missing from the Destinations.`;
       if (l.create && !(l.create.retentionDays >= 1 && l.create.retentionDays <= 3650))
         return `Retention for the new Lake dataset ${l.datasetId} must be 1 to 3650 days.`;
+      const layoutErr = validateLakeLayout(l.create);
+      if (layoutErr)
+        return `${l.datasetId}: ${layoutErr}`;
     }
     if (new Set((r.lakeOutputs ?? []).map((l) => l.datasetId)).size !== (r.lakeOutputs ?? []).length)
       return "The same Lake dataset is listed twice.";
@@ -1195,6 +1220,24 @@ function validateSendTarget(target) {
       return "Choose what happens to the Route when the run ends.";
     if (r.pipeline !== void 0 && !/^[A-Za-z0-9_.:-]{1,512}$/.test(r.pipeline))
       return "The Pipeline id contains invalid characters.";
+  }
+  return void 0;
+}
+function validateLakeLayout(l) {
+  if (!l)
+    return void 0;
+  if (l.format !== void 0 && l.format !== "json" && l.format !== "parquet")
+    return "Choose Parquet or JSON for the new Lake dataset.";
+  const p = l.partitions ?? [];
+  if (p.length > 3)
+    return "A Lake dataset takes at most 3 Lake Partitions.";
+  if (new Set(p).size !== p.length)
+    return "A Lake Partition is listed twice.";
+  for (const f of p) {
+    if (!IDENTIFIER.test(f))
+      return `"${f}" is not a valid Lake Partition field. Use letters, digits and underscores.`;
+    if (f === "_time")
+      return "Lake datasets are already partitioned by _time; choose other fields as Lake Partitions.";
   }
   return void 0;
 }
@@ -1209,6 +1252,11 @@ function validateExportTarget(t) {
     return "The Lake ID contains invalid characters.";
   if (t.create && !(t.create.retentionDays >= 1))
     return "Retention must be at least one day.";
+  if (t.create && t.kind === "lake") {
+    const err = validateLakeLayout(t.create);
+    if (err)
+      return err;
+  }
   if (t.create && t.kind === "search") {
     if (!t.create.engineId?.trim())
       return "Choose the lakehouse engine for the new dataset, or create one.";
@@ -1241,8 +1289,29 @@ function sendClause(target) {
     throw new Error(`Invalid Worker Group id: ${target.group}`);
   return `send${tee} group=${target.group}`;
 }
-function withExtraFields(query, fields, tags) {
+var EVENT_TIME_DIVISOR = { s: 1, ms: 1e3, us: 1e6, ns: 1e9 };
+function validateEventTime(et) {
+  if (!IDENTIFIER.test(et.field))
+    return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
+  if (et.field === "_time")
+    return "Choose the field that holds the event\u2019s own time, not _time.";
+  if (!["auto", "s", "ms", "us", "ns"].includes(et.unit))
+    return "Choose the unit of the event time field.";
+  return void 0;
+}
+function eventTimeStage(et) {
+  const err = validateEventTime(et);
+  if (err)
+    throw new Error(err);
+  const v = `todouble(${et.field})`;
+  const div = et.unit === "auto" ? `iff(${v} > 1e17, 1e9, iff(${v} > 1e14, 1e6, iff(${v} > 1e11, 1e3, 1)))` : String(EVENT_TIME_DIVISOR[et.unit]);
+  const value = div === "1" ? v : `${v} / ${div}`;
+  return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
+}
+function withExtraFields(query, fields, tags, eventTime) {
   let q = query;
+  if (eventTime)
+    q = `${trimTrailingPipe(q)} | ${eventTimeStage(eventTime)}`;
   if (fields.length) {
     for (const f of fields) {
       const err = validateExtraField(f);
@@ -1271,7 +1340,7 @@ function chunkQuery(config, runId, cacheTag) {
   return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag);
 }
 function chunkStages(config, runId, cacheTag) {
-  const base = withExtraFields(config.query, config.extraFields, config.tags);
+  const base = withExtraFields(config.query, config.extraFields, config.tags, config.eventTime);
   switch (config.delivery) {
     case "search":
       return base;
@@ -1609,6 +1678,22 @@ function createDone(run) {
   delete run.cache.createErrorSince;
   delete run.cache.createRetries;
   delete run.cache.createRetryAt;
+}
+function layoutText(l) {
+  const parts = [];
+  if (l?.format)
+    parts.push(`as ${l.format === "parquet" ? "Parquet" : "JSON"}`);
+  if (l?.partitions?.length)
+    parts.push(`Lake Partitions ${l.partitions.join(", ")}`);
+  return parts.length ? ` (${parts.join(", ")}; hourly time partitions are automatic)` : "";
+}
+async function createLakeDatasetLogged(run, deps, lakeId, id, create, description) {
+  const layout = create.format || create.partitions?.length ? { format: create.format, partitions: create.partitions } : void 0;
+  const r = await deps.api.createLakeDataset(lakeId, id, create.retentionDays, description, create.searchVersion, layout);
+  if (r.layoutRefused) {
+    log(run, deps.now(), "warn", `Cribl did not take the format or Lake Partitions for ${id}, so it was created with Cribl's defaults (still partitioned by hour). Set them in Cribl Lake if you need them. ${r.layoutRefused}`);
+  }
+  return r.created;
 }
 
 // shared/engine/alerts.ts
@@ -2624,6 +2709,11 @@ function validateConfig(config, settings) {
     if (e)
       errors.push(e);
   }
+  if (config.eventTime) {
+    const e = validateEventTime(config.eventTime);
+    if (e)
+      errors.push(`Event time: ${e}`);
+  }
   if (config.tags?.templates.length) {
     const e = validateTags(config.tags);
     if (e)
@@ -3609,10 +3699,10 @@ async function setupStreamRouting(run, deps) {
           }
           for (const l of lakeMissing) {
             if (l.create && !s.createdDatasets?.includes(l.datasetId)) {
-              const made = await deps.api.createDataset("default", l.datasetId, l.create.retentionDays, `Created by the Search Splitter app for run ${run.config.name} (${run.id}), written through Stream.`, l.create.searchVersion);
+              const made = await createLakeDatasetLogged(run, deps, "default", l.datasetId, l.create, `Created by the Search Splitter app for run ${run.config.name} (${run.id}), written through Stream.`);
               if (made) {
                 (s.createdDatasets ??= []).push(l.datasetId);
-                log(run, deps.now(), "info", `Created Lake dataset ${l.datasetId} (${l.create.retentionDays} days retention).`);
+                log(run, deps.now(), "info", `Created Lake dataset ${l.datasetId} (${l.create.retentionDays} days retention)${layoutText(l.create)}.`);
               }
             }
             const out = buildLakeOutput(l.datasetId);
@@ -4298,16 +4388,10 @@ async function createExportDataset(run, deps) {
     const conflict = lakeNameConflict(t.datasetId, await deps.api.listDatasets(t.lakeId ?? "default"));
     if (conflict)
       throw new Error(conflict);
-    const created = await deps.api.createDataset(
-      t.lakeId ?? "default",
-      t.datasetId,
-      t.create.retentionDays,
-      `Created by Search Splitter for run "${run.config.name}".`,
-      t.create.searchVersion
-    );
+    const created = await createLakeDatasetLogged(run, deps, t.lakeId ?? "default", t.datasetId, t.create, `Created by Search Splitter for run "${run.config.name}".`);
     cache.create = "completed";
     createDone(run);
-    log(run, now, "info", created ? `Created Lake dataset ${t.datasetId}${t.create.searchVersion ? ` (Search ${t.create.searchVersion})` : ""}.` : `Lake dataset ${t.datasetId} already exists; exporting into it.`);
+    log(run, now, "info", created ? `Created Lake dataset ${t.datasetId}${t.create.searchVersion ? ` (Search ${t.create.searchVersion})` : ""}${layoutText(t.create)}.` : `Lake dataset ${t.datasetId} already exists; exporting into it.`);
     return true;
   } catch (e) {
     if (waitOnTransient(run, now, e, `the ${what}`))
@@ -4508,7 +4592,7 @@ async function prepareDestination(run, d, deps, now) {
       const conflict = lakeNameConflict(x.datasetId, await deps.api.listDatasets(x.lakeId ?? "default"));
       if (conflict)
         throw new Error(conflict);
-      created = await deps.api.createDataset(x.lakeId ?? "default", x.datasetId, x.create.retentionDays, `Created by Search Splitter for run "${run.config.name}".`, x.create.searchVersion);
+      created = await createLakeDatasetLogged(run, deps, x.lakeId ?? "default", x.datasetId, x.create, `Created by Search Splitter for run "${run.config.name}".`);
     }
     cache.destReady = [...cache.destReady ?? [], d.id];
     log(run, now, "info", created ? `Created ${describeDestination(d)}.` : `${describeDestination(d)} already exists; delivering into it.`);

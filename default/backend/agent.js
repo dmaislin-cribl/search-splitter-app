@@ -695,14 +695,34 @@ var CriblApi = class {
    * Creates a Lake dataset. `searchVersion` sets `searchConfig.searchVersion`; leaving it out lets
    * Cribl pick its default (v1). Cribl answers 403 to v2 when Search v2 is not licensed or enabled.
    */
-  async createDataset(lakeId, id, retentionDays, description, searchVersion) {
-    const res = await this.call(this.datasets(lakeId), {
+  async createDataset(lakeId, id, retentionDays, description, searchVersion, layout) {
+    return (await this.createLakeDataset(lakeId, id, retentionDays, description, searchVersion, layout)).created;
+  }
+  /**
+   * createDataset, saying whether Cribl took the layout. `layout` adds `format` and `acceleratedFields`
+   * (Lake Partitions). When Cribl answers 400 to a body with a layout, the dataset is created again
+   * without it, so the run still goes ahead, and `layoutRefused` carries Cribl's reason.
+   */
+  async createLakeDataset(lakeId, id, retentionDays, description, searchVersion, layout) {
+    const extras = {};
+    if (layout?.format)
+      extras.format = layout.format;
+    if (layout?.partitions?.length)
+      extras.acceleratedFields = layout.partitions.slice(0, 3);
+    const post = (withLayout) => this.call(this.datasets(lakeId), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, retentionPeriodInDays: retentionDays, description, ...searchVersion ? { searchConfig: { searchVersion } } : {} })
+      body: JSON.stringify({ id, retentionPeriodInDays: retentionDays, description, ...searchVersion ? { searchConfig: { searchVersion } } : {}, ...withLayout ? extras : {} })
     });
+    let res = await post(true);
+    let layoutRefused;
+    if (res.status === 400 && Object.keys(extras).length) {
+      layoutRefused = (await res.text().catch(() => "")).slice(0, 300) || "HTTP 400";
+      res = await post(false);
+    }
+    const done = (created) => ({ created, ...layoutRefused ? { layoutRefused } : {} });
     if (res.status === 409)
-      return false;
+      return done(false);
     if (res.status === 403 && searchVersion === "v2") {
       const body = await res.text().catch(() => "");
       if (/v2|licen/i.test(body)) {
@@ -712,7 +732,7 @@ var CriblApi = class {
     }
     if (!res.ok)
       return toError(res);
-    return true;
+    return done(true);
   }
   async deleteDataset(lakeId, id) {
     const res = await this.call(this.datasets(lakeId, `/${encodeURIComponent(id)}`), { method: "DELETE" });
@@ -821,7 +841,9 @@ var CriblApi = class {
         lakehouse: !!type && LAKEHOUSE_TYPES.test(type),
         migratable: !!type && MIGRATABLE_TYPES.test(type),
         intelligenceEnabled: typeof d.intelligenceEnabled === "boolean" ? d.intelligenceEnabled : void 0,
-        engine: typeof d.engine === "string" ? d.engine : void 0
+        engine: typeof d.engine === "string" ? d.engine : void 0,
+        path: typeof d.path === "string" && d.path ? d.path : void 0,
+        bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0
       };
     }).sort((a, b) => a.id.localeCompare(b.id));
   }
@@ -1141,6 +1163,9 @@ function validateSendTarget(target) {
         return `The Lake Destination for ${l.datasetId} is missing from the Destinations.`;
       if (l.create && !(l.create.retentionDays >= 1 && l.create.retentionDays <= 3650))
         return `Retention for the new Lake dataset ${l.datasetId} must be 1 to 3650 days.`;
+      const layoutErr = validateLakeLayout(l.create);
+      if (layoutErr)
+        return `${l.datasetId}: ${layoutErr}`;
     }
     if (new Set((r.lakeOutputs ?? []).map((l) => l.datasetId)).size !== (r.lakeOutputs ?? []).length)
       return "The same Lake dataset is listed twice.";
@@ -1148,6 +1173,24 @@ function validateSendTarget(target) {
       return "Choose what happens to the Route when the run ends.";
     if (r.pipeline !== void 0 && !/^[A-Za-z0-9_.:-]{1,512}$/.test(r.pipeline))
       return "The Pipeline id contains invalid characters.";
+  }
+  return void 0;
+}
+function validateLakeLayout(l) {
+  if (!l)
+    return void 0;
+  if (l.format !== void 0 && l.format !== "json" && l.format !== "parquet")
+    return "Choose Parquet or JSON for the new Lake dataset.";
+  const p = l.partitions ?? [];
+  if (p.length > 3)
+    return "A Lake dataset takes at most 3 Lake Partitions.";
+  if (new Set(p).size !== p.length)
+    return "A Lake Partition is listed twice.";
+  for (const f of p) {
+    if (!IDENTIFIER.test(f))
+      return `"${f}" is not a valid Lake Partition field. Use letters, digits and underscores.`;
+    if (f === "_time")
+      return "Lake datasets are already partitioned by _time; choose other fields as Lake Partitions.";
   }
   return void 0;
 }
@@ -1162,6 +1205,11 @@ function validateExportTarget(t2) {
     return "The Lake ID contains invalid characters.";
   if (t2.create && !(t2.create.retentionDays >= 1))
     return "Retention must be at least one day.";
+  if (t2.create && t2.kind === "lake") {
+    const err = validateLakeLayout(t2.create);
+    if (err)
+      return err;
+  }
   if (t2.create && t2.kind === "search") {
     if (!t2.create.engineId?.trim())
       return "Choose the lakehouse engine for the new dataset, or create one.";
@@ -1194,8 +1242,29 @@ function sendClause(target) {
     throw new Error(`Invalid Worker Group id: ${target.group}`);
   return `send${tee} group=${target.group}`;
 }
-function withExtraFields(query, fields, tags) {
+var EVENT_TIME_DIVISOR = { s: 1, ms: 1e3, us: 1e6, ns: 1e9 };
+function validateEventTime(et) {
+  if (!IDENTIFIER.test(et.field))
+    return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
+  if (et.field === "_time")
+    return "Choose the field that holds the event\u2019s own time, not _time.";
+  if (!["auto", "s", "ms", "us", "ns"].includes(et.unit))
+    return "Choose the unit of the event time field.";
+  return void 0;
+}
+function eventTimeStage(et) {
+  const err = validateEventTime(et);
+  if (err)
+    throw new Error(err);
+  const v = `todouble(${et.field})`;
+  const div = et.unit === "auto" ? `iff(${v} > 1e17, 1e9, iff(${v} > 1e14, 1e6, iff(${v} > 1e11, 1e3, 1)))` : String(EVENT_TIME_DIVISOR[et.unit]);
+  const value = div === "1" ? v : `${v} / ${div}`;
+  return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
+}
+function withExtraFields(query, fields, tags, eventTime) {
   let q = query;
+  if (eventTime)
+    q = `${trimTrailingPipe(q)} | ${eventTimeStage(eventTime)}`;
   if (fields.length) {
     for (const f of fields) {
       const err = validateExtraField(f);
@@ -1224,7 +1293,7 @@ function chunkQuery(config, runId, cacheTag) {
   return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag);
 }
 function chunkStages(config, runId, cacheTag) {
-  const base = withExtraFields(config.query, config.extraFields, config.tags);
+  const base = withExtraFields(config.query, config.extraFields, config.tags, config.eventTime);
   switch (config.delivery) {
     case "search":
       return base;
@@ -1270,6 +1339,105 @@ function sizeQuery(query) {
 }
 var DS_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[A-Za-z0-9_*-]+)`;
 var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+dataset\s*=\s*${DS_VALUE})+\s*\)`, "i");
+
+// shared/partitions.ts
+var UNIT_RANK = { none: 0, year: 1, month: 2, day: 3, hour: 4, minute: 5 };
+var DIRECTIVE_UNIT = {
+  Y: "year",
+  y: "year",
+  G: "year",
+  m: "month",
+  b: "month",
+  B: "month",
+  h: "month",
+  d: "day",
+  e: "day",
+  j: "day",
+  F: "day",
+  D: "day",
+  x: "day",
+  H: "hour",
+  I: "hour",
+  k: "hour",
+  l: "hour",
+  M: "minute",
+  R: "minute",
+  T: "minute",
+  S: "minute",
+  s: "minute",
+  Q: "minute",
+  c: "minute"
+};
+function finer(a, b) {
+  return UNIT_RANK[b] > UNIT_RANK[a] ? b : a;
+}
+function parsePartitionPath(path) {
+  if (!path || !path.trim())
+    return void 0;
+  let timeUnit = "none";
+  let timeKey;
+  const fields = [];
+  for (const m of path.matchAll(/(?:([A-Za-z_][\w-]*)=)?\$\{([^}]*)\}/g)) {
+    const [, outerKey, tok] = m;
+    const time = /^_time:(.*)$/.exec(tok);
+    if (time) {
+      const fmt = time[1];
+      for (const d of fmt.matchAll(/%([A-Za-z])/g)) {
+        const u = DIRECTIVE_UNIT[d[1]];
+        if (u)
+          timeUnit = finer(timeUnit, u);
+      }
+      timeKey = /^([A-Za-z_][\w-]*)=/.exec(fmt)?.[1] ?? outerKey ?? timeKey;
+      continue;
+    }
+    const name = tok.split(":")[0].trim();
+    if (/^[A-Za-z_]\w*$/.test(name) && name !== "_time" && !fields.includes(name))
+      fields.push(name);
+  }
+  return { timeUnit, timeKey, fields };
+}
+var UNIT_WORD = {
+  none: "not by time",
+  year: "by year",
+  month: "by month",
+  day: "by day",
+  hour: "by hour",
+  minute: "by minute"
+};
+var MAX_LAKE_PARTITIONS = 3;
+var HIGH_CARDINALITY = /^(account_?id|accountid|host(name)?|ip|src_?ip|dest_?ip|user(name)?|id|uid|guid|file|path)$/i;
+function partitionAdvice(ds) {
+  const kind = `${ds.type ?? ""} ${ds.provider ?? ""}`;
+  if (ds.lakehouse)
+    return { coarse: false, summary: "Lakehouse dataset: indexed by time.", securityLake: false, partitions: [] };
+  if (/cribl_lake/i.test(kind) && !ds.path) {
+    return { coarse: false, summary: "Cribl Lake dataset: partitioned by hour.", securityLake: false, partitions: [] };
+  }
+  const layout = parsePartitionPath(ds.path);
+  const securityLake = /^aws-security-data-lake-/i.test(ds.bucket ?? "") || /eventDay=/i.test(ds.path ?? "") || /security.?lake/i.test(kind);
+  if (!layout) {
+    if (!securityLake)
+      return { coarse: false, summary: "Partitioning not known.", securityLake, partitions: [] };
+    return {
+      coarse: true,
+      summary: "Amazon Security Lake: partitioned by day (eventDay).",
+      securityLake,
+      eventTime: { field: "time", unit: "ms" },
+      partitions: ["region"]
+    };
+  }
+  const coarse = UNIT_RANK[layout.timeUnit] < UNIT_RANK.hour;
+  const unit = `${UNIT_WORD[layout.timeUnit]}${layout.timeKey ? ` (${layout.timeKey})` : ""}`;
+  const summary = `Partitioned ${unit}${layout.fields.length ? `, then ${layout.fields.join(", ")}` : ""}.`;
+  return {
+    layout,
+    coarse,
+    summary,
+    securityLake,
+    eventTime: coarse ? securityLake ? { field: "time", unit: "ms" } : void 0 : void 0,
+    partitions: layout.fields.filter((f) => !HIGH_CARDINALITY.test(f)).slice(0, MAX_LAKE_PARTITIONS)
+  };
+}
 
 // shared/streamRouting.ts
 var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
@@ -1987,6 +2155,11 @@ function validateConfig(config, settings) {
     const e = validateExtraField(f);
     if (e)
       errors.push(e);
+  }
+  if (config.eventTime) {
+    const e = validateEventTime(config.eventTime);
+    if (e)
+      errors.push(`Event time: ${e}`);
   }
   if (config.tags?.templates.length) {
     const e = validateTags(config.tags);
@@ -3516,6 +3689,20 @@ function suggestChunking(input) {
     }
     neededChunks = chunks > input.maxChunks ? chunks : void 0;
   }
+  let partitionNote;
+  const part = input.partitionSeconds;
+  if (part && pick.seconds < part && range >= part) {
+    const blocker = limits.find((l) => (l.by === "rows" || l.by === "timeout") && l.seconds < part);
+    const whole = NICE_SIZES.find((s) => s.seconds === part);
+    if (!blocker && whole && countChunks(input.earliest, input.latest, whole.seconds) <= input.maxChunks) {
+      pick = whole;
+      chunks = countChunks(input.earliest, input.latest, pick.seconds);
+      limitedBy = "partition";
+    } else {
+      const unit = part === 86400 ? "day" : fmtDur(part);
+      partitionNote = `The source is partitioned by ${unit}, so each ${sizeAdjective(pick)} chunk lists that whole ${unit} of objects: about ${Math.round(part / pick.seconds)} chunks read the same objects.`;
+    }
+  }
   const chunkSearchSeconds = cost ? pick.seconds * cost : void 0;
   const gentle = Math.max(1, Math.min(4, input.maxConcurrency, chunks));
   const longRun = chunkSearchSeconds !== void 0 && Math.ceil(chunks / gentle) * chunkSearchSeconds > 86400;
@@ -3539,13 +3726,17 @@ function suggestChunking(input) {
     parts.push(`Each chunk should take about ${fmtDur(chunkSearchSeconds)}, half the chunk timeout.`);
   if (limitedBy === "range")
     parts.push(`${label} chunks split the range into about ${TARGET_CHUNKS} searches.`);
+  if (limitedBy === "partition")
+    parts.push(`The source is partitioned by day, so ${label} chunks read each day's objects once instead of listing the whole day for every shorter chunk.`);
+  if (partitionNote)
+    parts.push(partitionNote);
   if (limitedBy === "maxChunks")
     parts.push(`Larger than ideal to stay within ${input.maxChunks.toLocaleString()} chunks${chunkSearchSeconds ? `; each should take about ${fmtDur(chunkSearchSeconds)}` : ""}.${rowBound ? " Auto-split can break up chunks that still hit the limit." : ""}`);
   if (totalSeconds !== void 0)
     parts.push(`With ${concurrency} at a time the run should take about ${fmtDur(totalSeconds)}.`);
   if (neededChunks)
     parts.push(`It needs about ${neededChunks.toLocaleString()} chunks, more than the ${input.maxChunks.toLocaleString()} allowed per run. Split it into several runs (for example ${Math.ceil(neededChunks / input.maxChunks)} runs over consecutive parts of the range), raise "Maximum chunks per run" in Settings, or narrow the query.`);
-  return { amount: pick.amount, unit: pick.unit, seconds: pick.seconds, chunks, concurrency, perChunk, chunkSearchSeconds, totalSeconds, replaySpeed, limitedBy, neededChunks, problem, reason: parts.join(" ") };
+  return { amount: pick.amount, unit: pick.unit, seconds: pick.seconds, chunks, concurrency, perChunk, chunkSearchSeconds, totalSeconds, replaySpeed, limitedBy, neededChunks, problem, partitionNote, reason: parts.join(" ") };
 }
 var FULL_COUNT_MAX_SECONDS = 86400;
 var SAMPLE_COUNT = 6;
@@ -3672,6 +3863,29 @@ function approachAdvice(input) {
       gains: onlySorts ? ["Each executor sends its own events, in parallel.", "Nothing about which events are sent changes."] : ["Each executor sends its own events, in parallel."],
       costs: onlySorts ? ["Events arrive in the order each executor finds them, not sorted (they were only sorted within a chunk before)."] : ["The destination receives raw events, not the result of this stage, unless Stream does it."],
       action: fixed && fixed !== input.query.trim() ? { kind: "drop-sort", label: `Remove ${gathers.join(", ")}`, query: fixed } : void 0
+    });
+  }
+  const p = input.partition;
+  if (p && writes && !p.eventTimeSet) {
+    out.push({
+      id: "event-time",
+      title: "Write each event under its own hour",
+      why: `${p.summary} A search over it lists a whole day of objects even for one hour, and its events can all carry the partition's time. Cribl Lake partitions what it stores by _time down to the hour, so set each event's _time from ${p.field ?? "its own time field"} as it is written. Later searches on the destination then read only the hours they ask for.`,
+      gains: ["The destination is partitioned by the hour of each event, not by the day it was stored under.", "Searches over a few hours read a few hours of files."],
+      costs: ["Events without the field keep the time the source gave them. Use Check event time first."],
+      action: { kind: "event-time", label: "Set Event time" }
+    });
+  }
+  if (p?.daySeconds && input.chunkSeconds && input.chunkSeconds < p.daySeconds) {
+    const n2 = Math.round(p.daySeconds / input.chunkSeconds);
+    const offset = input.earliest !== void 0 ? input.earliest % p.daySeconds : 0;
+    out.push({
+      id: "align-day",
+      title: "Use whole-day chunks for a day-partitioned source",
+      why: `Each chunk shorter than a day still lists and reads that whole day of objects, so ${n2} chunks read the same day's files ${n2} times. One-day chunks read each day once${offset ? ", best with the range starting at midnight UTC" : ""}.`,
+      gains: [`About ${n2} times less listing and reading of the source.`],
+      costs: ["Each chunk holds a day of events, so a failed chunk redoes a day."],
+      action: { kind: "align-day", label: "Use 1-day chunks" }
     });
   }
   if (writes && !input.tuneConcurrency && input.concurrency >= 3) {
@@ -3879,7 +4093,7 @@ function configFromSpec(spec, settings, opts) {
       kind: exportKind,
       datasetId: (spec.dataset ?? "").trim(),
       lakeId: exportKind === "lake" ? settings.lakeId : void 0,
-      create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0 } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
+      create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0, format: spec.lakeFormat, partitions: spec.lakePartitions?.length ? spec.lakePartitions : void 0 } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
       tag: true,
       tee
     } : void 0,
@@ -3902,6 +4116,7 @@ function configFromSpec(spec, settings, opts) {
     timeZone: spec.timeZone ?? settings.defaultTimeZone,
     extraFields: (spec.extraFields ?? []).filter((f) => f?.name?.trim()),
     tags: spec.tags?.length ? { field: DEFAULT_TAG_FIELD, templates: spec.tags, values: [] } : void 0,
+    eventTime: spec.eventTimeField?.trim() ? { field: spec.eventTimeField.trim(), unit: spec.eventTimeUnit ?? "auto" } : void 0,
     maxResults: spec.maxResults,
     targetEvents: spec.chunk ? void 0 : spec.targetEvents,
     adaptive: spec.adaptive ?? true,
@@ -4032,6 +4247,10 @@ var SPEC_SCHEMA = {
     newEngineSize: { type: "string", description: "Create that engine at this size (3xsmall \u2026 2xlarge)." },
     lakeVersion: { type: "string", enum: ["v1", "v2"] },
     datasetSuffix: { type: "boolean", description: "Add _YYYYmmddHH to a new dataset name. Default true." },
+    lakeFormat: { type: "string", enum: ["parquet", "json"], description: "export-lake + createDataset: storage format of the new Lake dataset. Parquet searches faster. Omit = Cribl default (JSON)." },
+    lakePartitions: { type: "array", maxItems: 3, items: { type: "string" }, description: "export-lake + createDataset: up to 3 Lake Partitions, low-cardinality fields, broad first. Time partitions to the hour are automatic." },
+    eventTimeField: { type: "string", description: "Set each event's _time from this epoch field before it is written, so a day-partitioned source (list_datasets says repartition) lands under each event's own hour. Amazon Security Lake: time." },
+    eventTimeUnit: { type: "string", enum: ["auto", "s", "ms", "us", "ns"], description: "Unit of eventTimeField. Default auto. Amazon Security Lake: ms." },
     deleteCacheAfterSend: { type: "boolean" },
     autoSend: { type: "boolean", description: "lake: send without waiting for send_cache." },
     rowLimit: { type: "number" },
@@ -4600,7 +4819,10 @@ var AGENT_TOOLS = [
     inputSchema: { type: "object", properties: {} },
     async run(ctx) {
       const ds = await ctx.api.searchDatasets();
-      return ok(ds.map((d) => ({ id: d.id, type: d.type, provider: d.provider, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description })));
+      return ok(ds.map((d) => {
+        const p = partitionAdvice(d);
+        return { id: d.id, type: d.type, provider: d.provider, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet${p.partitions.length ? `, Lake Partitions ${p.partitions.join(", ")}` : ""}) and 1-day chunks.` } : {} };
+      }));
     }
   },
   {
