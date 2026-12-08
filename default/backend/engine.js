@@ -196,6 +196,22 @@ function parseResults(text) {
   }
   return { rows, total };
 }
+function resultsHeader(text) {
+  const head = text.split("\n").find((l) => l.includes('"isFinished"'));
+  if (!head)
+    return {};
+  try {
+    const h = JSON.parse(head);
+    return {
+      finished: Boolean(h.isFinished),
+      stored: typeof h.persistedEventCount === "number" ? h.persistedEventCount : void 0,
+      matched: typeof h.totalEventCount === "number" ? h.totalEventCount : void 0,
+      limited: Array.isArray(h.warnings) && h.warnings.some((w) => w?.type === "MAX_RESULTS_PER_SEARCH")
+    };
+  } catch {
+    return {};
+  }
+}
 var ms = (v) => typeof v === "number" && v > 0 ? v : void 0;
 function toJobInfo(item) {
   const info = item.completionInfo;
@@ -388,16 +404,12 @@ var CriblApi = class {
     if (!res.ok)
       return toError(res);
     const text = await res.text();
-    const parsed = parseResults(text);
-    let finished;
-    const head = text.split("\n").find((l) => l.includes('"isFinished"'));
-    if (head) {
-      try {
-        finished = Boolean(JSON.parse(head).isFinished);
-      } catch {
-      }
-    }
-    return { ...parsed, finished };
+    return { ...parseResults(text), ...resultsHeader(text) };
+  }
+  /** A finished job's counts from its results header (one row read): stored, matched, cut off. */
+  async resultCounts(id) {
+    const r = await this.resultsPage(id, 0, 1);
+    return { stored: r.stored ?? r.total, matched: r.matched, limited: r.limited };
   }
   /** Search job history visible to the caller, newest first. */
   async listJobs(opts = {}) {
