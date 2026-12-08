@@ -187,9 +187,9 @@ function parseResults(text) {
       continue;
     const obj = JSON.parse(t);
     if (obj && typeof obj === "object" && "isFinished" in obj && "job" in obj) {
-      const n2 = obj.totalEventCount ?? obj.persistedEventCount;
-      if (typeof n2 === "number")
-        total = n2;
+      const n3 = obj.totalEventCount ?? obj.persistedEventCount;
+      if (typeof n3 === "number")
+        total = n3;
     } else {
       rows.push(obj);
     }
@@ -311,9 +311,25 @@ var CriblApi = class {
       const sent = m?.sendMetrics?.eventsOut;
       if (sent === void 0)
         return void 0;
-      return { sent, dropped: m?.sendMetrics?.droppedEvents };
+      const t = m?.totalMetrics ?? {};
+      const num = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { sent, dropped: m?.sendMetrics?.droppedEvents, ...num(t.bytesIn) !== void 0 ? { bytesIn: num(t.bytesIn) } : {}, ...num(t.eventsIn) !== void 0 ? { eventsIn: num(t.eventsIn) } : {} };
     } catch {
       return void 0;
+    }
+  }
+  /** What a finished job read, from its metrics (totalMetrics bytesIn / eventsIn). Undefined fields when Cribl reports none. */
+  async readStats(id) {
+    try {
+      const res = await this.call(this.job(id, "/metrics"));
+      if (!res.ok)
+        return {};
+      const body = await res.json();
+      const t = (body?.metrics ?? body?.items?.[0]?.metrics ?? body)?.totalMetrics ?? {};
+      const num = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { bytes: num(t.bytesIn), events: num(t.eventsIn) };
+    } catch {
+      return {};
     }
   }
   /**
@@ -1068,14 +1084,14 @@ function gitDate(d) {
 function filePaths(nodes, prefix = "") {
   if (!Array.isArray(nodes))
     return [];
-  return nodes.flatMap((n2) => {
-    if (typeof n2 === "string")
-      return [prefix ? `${prefix}/${n2}` : n2];
-    const name = n2?.name;
+  return nodes.flatMap((n3) => {
+    if (typeof n3 === "string")
+      return [prefix ? `${prefix}/${n3}` : n3];
+    const name = n3?.name;
     if (typeof name !== "string" || !name)
       return [];
     const path = prefix ? `${prefix}/${name}` : name;
-    const kids = n2.children;
+    const kids = n3.children;
     return Array.isArray(kids) && kids.length ? filePaths(kids, path) : [path];
   });
 }
@@ -1489,6 +1505,13 @@ function writesAsItRuns(delivery) {
 function exportCountQuery(datasetId, runId) {
   return `cribl dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)} | summarize n=count() by sc_try`;
 }
+function exportCleanQuery(datasetId, runId, supersededTags, finalTags) {
+  const base = `dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)}`;
+  if (supersededTags.length && supersededTags.length <= finalTags.length) {
+    return `${base} | where sc_try !in (${supersededTags.map(kqlString).join(", ")})`;
+  }
+  return `${base}${cacheTagFilter(finalTags)}`;
+}
 function cacheTagFilter(tags) {
   if (!tags.length)
     return " | where false";
@@ -1741,7 +1764,9 @@ function resetChunk(c) {
     "throttles",
     "check",
     "writtenCount",
-    "progress"
+    "progress",
+    "bytesRead",
+    "eventsScanned"
   ]) {
     delete c[k];
   }
@@ -1958,9 +1983,9 @@ function countChunks(earliest, latest, size) {
   return Math.ceil((latest - earliest) / size);
 }
 function planChunks(earliest, latest, size) {
-  const n2 = countChunks(earliest, latest, size);
+  const n3 = countChunks(earliest, latest, size);
   const chunks = [];
-  for (let i = 0; i < n2; i++) {
+  for (let i = 0; i < n3; i++) {
     const start = earliest + i * size;
     chunks.push({
       id: `c${i + 1}`,
@@ -2011,11 +2036,11 @@ function replanUnstarted(chunks, size, prefix) {
   }
   const drop = new Set(stretches.flatMap((s) => [...s.ids]));
   const taken = new Set(chunks.map((c) => c.id));
-  let n2 = 0;
+  let n3 = 0;
   const nextId = () => {
     let id;
     do
-      id = `${prefix}${++n2}`;
+      id = `${prefix}${++n3}`;
     while (taken.has(id));
     taken.add(id);
     return id;
@@ -2057,13 +2082,13 @@ function isStalled(c, stallMinutes, now) {
   return now - c.progress.changedAt >= stallMinutes * 6e4;
 }
 function movedEvents(run) {
-  return leafChunks(run.chunks).reduce((n2, c) => n2 + (c.status === "completed" ? c.eventCount ?? c.sentCount ?? 0 : 0), 0);
+  return leafChunks(run.chunks).reduce((n3, c) => n3 + (c.status === "completed" ? c.eventCount ?? c.sentCount ?? 0 : 0), 0);
 }
 function flowWindowMs(run) {
   const done = leafChunks(run.chunks).filter((c) => c.status === "completed" && c.startedAt && c.completedAt);
   if (!done.length)
     return FLOW_MIN_WINDOW_MS;
-  const avg = done.reduce((n2, c) => n2 + (c.completedAt - c.startedAt), 0) / done.length;
+  const avg = done.reduce((n3, c) => n3 + (c.completedAt - c.startedAt), 0) / done.length;
   return Math.min(FLOW_MAX_WINDOW_MS, Math.max(FLOW_MIN_WINDOW_MS, avg * 1.5));
 }
 var flowStartLimit = (concurrency) => Math.max(1, Math.ceil(concurrency / 2));
@@ -2097,7 +2122,7 @@ function tuneFlow(run, now, pending) {
   const rate = (moved - f.movedAtStart) / (elapsed / 6e4);
   f.rates[L] = rate;
   restart();
-  const fmt = (n2) => Math.round(n2).toLocaleString();
+  const fmt = (n3) => Math.round(n3).toLocaleString();
   if (f.holdUntil && now < f.holdUntil)
     return { limit: L };
   if (f.holdUntil) {
@@ -2268,6 +2293,10 @@ async function completeChunk(run, c, deps) {
   const { delivery, rowLimit } = run.config;
   if (delivery === "direct") {
     const m = await deps.api.sendMetrics(c.jobId);
+    if (m?.bytesIn !== void 0)
+      c.bytesRead = m.bytesIn;
+    if (m?.eventsIn !== void 0)
+      c.eventsScanned = m.eventsIn;
     c.sentCount = m?.sent;
     c.droppedCount = m?.dropped;
     c.eventCount = m?.sent ?? (run.config.send?.tee ? await deps.api.resultCount(c.jobId) : void 0);
@@ -2289,6 +2318,17 @@ async function completeChunk(run, c, deps) {
       c.writtenCount = m.sent;
     else
       delete c.writtenCount;
+  }
+  if (c.bytesRead === void 0 && (!deps.canSpend || deps.canSpend(10))) {
+    const read = await deps.api.readStats(c.jobId).catch(() => ({}));
+    if (read.bytes !== void 0)
+      c.bytesRead = read.bytes;
+    else
+      delete c.bytesRead;
+    if (read.events !== void 0)
+      c.eventsScanned = read.events;
+    else
+      delete c.eventsScanned;
   }
   const atLimit = rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= rowLimit;
   c.maybeTruncated = atLimit && rowLimitApplies(run.config);
@@ -2499,6 +2539,300 @@ function adaptChunks(run, now) {
   return split;
 }
 
+// shared/countCheck.ts
+function sourceCountQuery(query) {
+  return `${trimTrailingPipe(query)} | summarize n=count()`;
+}
+var CHECK_TRIES = 3;
+function deliveredCount(run, c) {
+  const d = run.config.delivery;
+  if (d === "direct")
+    return { n: c.sentCount, exact: c.sentCount !== void 0, how: "sent to Stream" };
+  if (d === "lake")
+    return { n: c.eventCount, exact: c.eventCount !== void 0, how: "in the cache" };
+  if (d === "export") {
+    const tagged = !!run.config.export?.tag;
+    return { n: c.eventCount, exact: c.eventCount !== void 0 && !c.countIsMinimum, how: tagged ? "in the dataset" : "reported written" };
+  }
+  return { n: c.eventCount, exact: c.eventCount !== void 0 && !c.maybeTruncated, how: "kept in the job" };
+}
+function compareCounts(run, chunks) {
+  let checked = 0;
+  let matched = 0;
+  let missing = 0;
+  let extra = 0;
+  let unknown = 0;
+  const mismatched = [];
+  for (const c of chunks) {
+    if (c.status !== "completed")
+      continue;
+    const src = c.check?.source;
+    const got = deliveredCount(run, c);
+    if (src === void 0 || !got.exact || got.n === void 0) {
+      unknown++;
+      continue;
+    }
+    checked++;
+    if (got.n === src)
+      matched++;
+    else {
+      mismatched.push(c.id);
+      if (src > got.n)
+        missing += src - got.n;
+      else
+        extra += got.n - src;
+    }
+  }
+  return { checked, matched, mismatched, missing, extra, unknown };
+}
+function describeCheck(cc) {
+  const n3 = (x) => (x ?? 0).toLocaleString();
+  const bad = cc.mismatched?.length ?? 0;
+  const parts = [
+    bad === 0 ? `All ${n3(cc.checked)} checked ${cc.checked === 1 ? "chunk matches" : "chunks match"} the source.` : `${bad.toLocaleString()} of ${n3(cc.checked)} checked ${cc.checked === 1 ? "chunk" : "chunks"} ${bad === 1 ? "differs" : "differ"} from the source: ${n3(cc.missing)} events missing, ${n3(cc.extra)} extra.`
+  ];
+  if (cc.unknown)
+    parts.push(`${n3(cc.unknown)} ${cc.unknown === 1 ? "chunk" : "chunks"} could not be compared exactly.`);
+  if (cc.missing)
+    parts.push("Missing events can also be late data that arrived after the chunk ran.");
+  if (cc.extra)
+    parts.push("Extra events usually mean a retried attempt was delivered twice.");
+  return parts.join(" ");
+}
+function chunksToCount(chunks) {
+  return chunks.filter((c) => c.status === "completed" && c.check?.source === void 0 && !(c.check?.error && (c.check.tries ?? 0) >= CHECK_TRIES));
+}
+var LATE_RECOUNT_MAX_MINUTES = 7 * 24 * 60;
+function lateBaseline(run, c) {
+  return c.check?.source ?? deliveredCount(run, c).n;
+}
+function chunksToRecount(chunks) {
+  return chunks.filter((c) => c.status === "completed" && c.late?.source === void 0 && !(c.late?.error && (c.late.tries ?? 0) >= CHECK_TRIES));
+}
+function describeLate(lc) {
+  const grew = lc.grew?.length ?? 0;
+  if (!grew)
+    return `No late data: all ${(lc.checked ?? 0).toLocaleString()} chunks still hold what the run counted.`;
+  return `${grew.toLocaleString()} of ${(lc.checked ?? 0).toLocaleString()} chunks gained ${(lc.lateEvents ?? 0).toLocaleString()} events after the run counted them (data that arrived late). The run did not deliver those events.`;
+}
+
+// shared/validate.ts
+function findGapsAndOverlaps(run) {
+  const leaves = leafChunks(run.chunks);
+  const gaps = [];
+  const overlaps = [];
+  let cursor = run.config.earliest;
+  for (const c of leaves) {
+    if (c.earliest > cursor)
+      gaps.push({ from: cursor, to: c.earliest });
+    if (c.earliest < cursor)
+      overlaps.push({ from: c.earliest, to: Math.min(cursor, c.latest) });
+    cursor = Math.max(cursor, c.latest);
+  }
+  if (cursor < run.config.latest)
+    gaps.push({ from: cursor, to: run.config.latest });
+  return { gaps, overlaps };
+}
+var n = (v) => v.toLocaleString();
+function validateRun(run) {
+  const leaves = leafChunks(run.chunks);
+  const checks = [];
+  const { gaps, overlaps } = findGapsAndOverlaps(run);
+  checks.push({
+    id: "coverage",
+    label: "Chunks cover the whole time range",
+    state: gaps.length || overlaps.length ? "fail" : "pass",
+    detail: gaps.length || overlaps.length ? `${gaps.length} ${gaps.length === 1 ? "gap" : "gaps"} and ${overlaps.length} ${overlaps.length === 1 ? "overlap" : "overlaps"} found.` : `${n(leaves.length)} back-to-back windows, no gaps or overlaps.`
+  });
+  const notDone = leaves.filter((c) => c.status !== "completed");
+  checks.push({
+    id: "completed",
+    label: "Every chunk completed",
+    state: notDone.length ? run.status === "running" ? "unknown" : "fail" : "pass",
+    detail: notDone.length ? `${n(notDone.length)} of ${n(leaves.length)} not completed.` : `All ${n(leaves.length)} completed.`
+  });
+  const counted = leaves.filter((c) => c.eventCount !== void 0 || c.sentCount !== void 0);
+  const truncated = leaves.filter((c) => c.maybeTruncated);
+  const minimum = leaves.filter((c) => c.countIsMinimum);
+  const splits = run.chunks.filter((c) => c.status === "split").length;
+  if (!rowLimitApplies(run.config)) {
+    checks.push({
+      id: "row-limit",
+      label: "Row limit",
+      state: minimum.length ? "unknown" : "pass",
+      detail: minimum.length ? `The row limit doesn't cut off what this run writes, but ${n(minimum.length)} ${minimum.length === 1 ? "chunk was" : "chunks were"} counted from results the search job kept (tee=true), which stop at ${n(run.config.rowLimit)}. Those counts are minimums. Turn tee off, or tag the export, for exact counts.` : run.config.delivery === "lake" ? "Does not apply: export to lake writes every event, and the cache is counted directly." : "Does not apply: the export writes every event, and only the results a search job keeps are capped."
+    });
+  } else
+    checks.push({
+      id: "row-limit",
+      label: "No chunk reached the row limit",
+      state: truncated.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
+      detail: truncated.length ? `${n(truncated.length)} ${truncated.length === 1 ? "chunk" : "chunks"} returned ${n(run.config.rowLimit)} events or more and may be incomplete. Re-run with a smaller chunk size${run.config.delivery === "direct" || run.config.delivery === "export" ? "" : " or turn on auto-split"}.` : counted.length < leaves.length ? `Cribl did not report a count for ${n(leaves.length - counted.length)} ${leaves.length - counted.length === 1 ? "chunk" : "chunks"}.` : `All counts are under ${n(run.config.rowLimit)}${splits ? ` (${n(splits)} ${splits === 1 ? "chunk was" : "chunks were"} split automatically)` : ""}.`
+    });
+  if (run.config.delivery === "direct") {
+    const dropped = leaves.reduce((s, c) => s + (c.droppedCount ?? 0), 0);
+    const sent = leaves.reduce((s, c) => s + (c.sentCount ?? 0), 0);
+    const reported = leaves.filter((c) => c.sentCount !== void 0).length;
+    checks.push({
+      id: "dropped",
+      label: "No events dropped by send",
+      state: dropped ? "fail" : reported < leaves.length ? "unknown" : "pass",
+      detail: `${n(sent)} delivered, ${n(dropped)} dropped${reported < leaves.length ? `; ${n(leaves.length - reported)} ${leaves.length - reported === 1 ? "chunk" : "chunks"} reported no send metrics` : ""}.`
+    });
+  }
+  if (run.config.delivery === "export" && run.config.export) {
+    const t = run.config.export;
+    const dropped = leaves.reduce((s, c2) => s + (c2.droppedCount ?? 0), 0);
+    if (leaves.some((c2) => c2.droppedCount !== void 0)) {
+      checks.push({
+        id: "dropped",
+        label: "No events dropped by export",
+        state: dropped ? "fail" : "pass",
+        detail: `${n(dropped)} dropped${dropped ? ". Cribl drops events that do not fit the dataset (for example wrong field types)." : "."}`
+      });
+    }
+    const c = run.cache;
+    if (t.tag && c) {
+      const tags = leaves.map((x) => x.cacheTag).filter((x) => !!x);
+      checks.push({
+        id: "duplicates",
+        label: "No duplicate events from retried attempts",
+        state: c.verify !== "completed" ? "unknown" : c.superseded ? "warn" : "pass",
+        detail: c.verify !== "completed" ? "Counted after every chunk finishes." : c.superseded ? `${n(c.superseded)} events in ${t.datasetId} come from attempts that were retried. To read only the final attempts, use: ${exportCleanQuery(t.datasetId, run.id, c.supersededTags ?? [], tags)}` : `${n(c.verifyCount ?? 0)} events in ${t.datasetId}, all from the final attempt of each chunk.`
+      });
+    } else {
+      checks.push({
+        id: "duplicates",
+        label: "No duplicate events from retried attempts",
+        state: leaves.some((x) => (x.tries ?? x.attempts) > 1) ? "warn" : "pass",
+        detail: leaves.some((x) => (x.tries ?? x.attempts) > 1) ? "Some chunks were retried. Without tags, events from a failed attempt cannot be told apart in the dataset." : "No chunk was retried."
+      });
+    }
+  }
+  if (run.config.delivery === "lake" && run.cache) {
+    const c = run.cache;
+    const cached = c.verifyCount;
+    checks.push({
+      id: "cache-vs-sent",
+      label: "Everything in the cache was sent",
+      state: c.send !== "completed" || cached === void 0 || c.sendEvents === void 0 ? "unknown" : c.sendDropped ? "fail" : c.sendEvents === cached ? "pass" : c.sendEvents < cached ? "fail" : "warn",
+      waiting: c.send !== "completed" && c.send !== "failed",
+      detail: c.send !== "completed" ? run.status === "waiting_to_send" && !c.sendRequested ? `Waiting for you: the cache is complete and checked, and nothing is delivered until you choose ${run.config.lake?.destinations?.length ? "Deliver" : "Send to Stream"} at the top of the run.` : c.send === "running" || c.sendRequested ? "Delivering now. Checked when delivery finishes." : c.send === "failed" ? "Delivery failed. See the Lake cache card on the Chunks tab." : "Checked after the cache is delivered." : `Cache: ${cached === void 0 ? "?" : n(cached)}. Delivered: ${c.sendEvents === void 0 ? "?" : n(c.sendEvents)}. Dropped: ${n(c.sendDropped ?? 0)}.`
+    });
+  }
+  const cc = run.countCheck;
+  checks.push({
+    id: "source-counts",
+    label: "Each chunk's events match the source",
+    optional: !run.config.verifyCounts,
+    state: !run.config.verifyCounts ? "unknown" : !cc || cc.state === "pending" || cc.state === "running" ? "unknown" : cc.state === "failed" ? "warn" : cc.mismatched?.length ? "fail" : cc.unknown ? "warn" : "pass",
+    detail: !run.config.verifyCounts ? "Not checked. Turn on Verify counts against the source in New run to count each chunk at the source and compare." : !cc ? "Runs after the chunks finish." : cc.state === "pending" || cc.state === "running" ? "Counting the source for each chunk\u2026" : cc.state === "failed" ? "The count searches failed, so nothing could be compared." : describeCheck(cc)
+  });
+  const lc = run.lateCheck;
+  if (run.config.lateRecountMinutes || lc) {
+    checks.push({
+      id: "late-data",
+      label: "No data arrived after the chunks ran",
+      state: !lc || lc.state === "pending" || lc.state === "running" ? "unknown" : lc.state === "failed" ? "warn" : lc.grew?.length ? "fail" : "pass",
+      detail: !lc ? `Counted again ${run.config.lateRecountMinutes} minutes after the run finishes.` : lc.state === "pending" ? `Counts each chunk again at ${new Date(lc.dueAt).toISOString().replace("T", " ").slice(0, 16)} UTC.` : lc.state === "running" ? "Counting each chunk again\u2026" : lc.state === "failed" ? "The recount searches failed, so late data could not be checked." : describeLate(lc)
+    });
+  }
+  return checks;
+}
+function chunkVerdicts(run) {
+  const d = run.config.delivery;
+  const mismatched = new Set(run.countCheck?.mismatched ?? []);
+  const grew = new Map((run.lateCheck?.grew ?? []).map((g) => [g.id, g]));
+  const finished = run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send";
+  return leafChunks(run.chunks).map((c) => {
+    const review = [];
+    const missing = [];
+    if (c.status !== "completed") {
+      (finished ? review : missing).push(finished ? `Did not complete (${c.status}).` : "Not finished yet.");
+    } else {
+      if (c.maybeTruncated)
+        review.push(`Reached the row limit (${n(run.config.rowLimit)}), so it may be incomplete.`);
+      if (c.droppedCount)
+        review.push(`${n(c.droppedCount)} events dropped by ${d === "export" ? "export" : "send"}.`);
+      if (mismatched.has(c.id))
+        review.push(`The source count (${c.check?.source === void 0 ? "?" : n(c.check.source)}) differs from what was ${d === "lake" ? "cached" : d === "search" ? "found" : "delivered"}.`);
+      const g = grew.get(c.id);
+      if (g)
+        review.push(`Gained ${n(g.after - g.before)} events after it ran (late data).`);
+      if (d === "direct" && c.sentCount === void 0)
+        missing.push("Cribl reported no send metrics. Try Refresh counts from Cribl.");
+      else if (d === "export" && c.sentCount === void 0 && c.eventCount === void 0)
+        missing.push("Cribl reported no export statistics. Try Refresh counts from Cribl.");
+      else if (d === "lake" && c.eventCount === void 0)
+        missing.push(run.cache?.verify === "completed" ? "Not counted in the cache." : "Counted in the cache once every chunk is saved.");
+      else if (d === "search" && c.eventCount === void 0)
+        missing.push("Cribl reported no result count. Try Refresh counts from Cribl.");
+      if (c.countIsMinimum)
+        missing.push("The count is a minimum (the job kept only part of the results).");
+    }
+    return { id: c.id, verdict: review.length ? "review" : missing.length ? "unchecked" : "verified", reasons: [...review, ...missing] };
+  });
+}
+function runVerdict(run, checks = validateRun(run), chunks = chunkVerdicts(run)) {
+  const verified = chunks.filter((c) => c.verdict === "verified").length;
+  const base = { verified, total: chunks.length };
+  const counted = checks.filter((c) => !c.optional);
+  if (counted.some((c) => c.state === "fail") || chunks.some((c) => c.verdict === "review")) {
+    return { ...base, verdict: "review", title: "Some evidence needs review", text: "At least one check or chunk failed. See the checks and the chunks marked Needs review below." };
+  }
+  const complete = !counted.some((c) => c.state === "unknown") && chunks.every((c) => c.verdict === "verified");
+  if (run.config.delivery === "search") {
+    return complete ? { ...base, verdict: "no-send", title: "Every window was searched", text: "This run has no send step, so only the time coverage, completion and row-limit checks apply. They all passed." } : { ...base, verdict: "unchecked", title: "Not fully verified", text: "Some evidence is not available yet. A run that is unfinished, or whose counts Cribl did not report, cannot be fully verified." };
+  }
+  return complete ? { ...base, verdict: "verified", title: "No dropped data found", text: "Every window is covered, every chunk completed, no row limit was reached, and the counts agree." } : { ...base, verdict: "unchecked", title: "Not fully verified", text: "Some evidence is not available yet. A run that is unfinished, or whose statistics Cribl did not report, cannot be fully verified." };
+}
+function refreshableChunks(run) {
+  const d = run.config.delivery;
+  return leafChunks(run.chunks).filter((c) => c.status === "completed" && !!c.jobId).filter((c) => d === "direct" ? c.sentCount === void 0 : d === "export" ? c.sentCount === void 0 && c.eventCount === void 0 : d === "search" ? c.eventCount === void 0 : false).map((c) => c.id);
+}
+
+// shared/runStats.ts
+var FINISHED = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+function runStats(run) {
+  const leaves = leafChunks(run.chunks);
+  const s = { chunks: leaves.length, done: 0, failed: 0, measured: 0, searchMs: 0, windowSec: Math.max(0, run.config.latest - run.config.earliest), reruns: 0 };
+  const add = (k, v) => {
+    if (v !== void 0 && Number.isFinite(v))
+      s[k] = (s[k] ?? 0) + v;
+  };
+  const d = run.config.delivery;
+  for (const c of leaves) {
+    if (c.status === "completed")
+      s.done++;
+    if (c.status === "failed")
+      s.failed++;
+    s.reruns += c.reruns ?? 0;
+    add("found", c.eventCount);
+    if (d === "direct" || d === "export")
+      add("delivered", c.sentCount);
+    add("dropped", c.droppedCount);
+    add("source", c.check?.source);
+    if (c.bytesRead !== void 0) {
+      add("bytes", c.bytesRead);
+      s.measured++;
+    }
+    add("scanned", c.eventsScanned);
+    const start = c.startedAt ?? c.launchedAt;
+    if (c.status === "completed" && start && c.completedAt && c.completedAt > start)
+      s.searchMs += c.completedAt - start;
+  }
+  if (d === "lake") {
+    if (run.cache?.verifyCount !== void 0)
+      s.found = run.cache.verifyCount;
+    if (run.cache?.send === "completed" && run.cache.sendEvents !== void 0)
+      s.delivered = run.cache.sendEvents;
+  }
+  if (FINISHED.has(run.status))
+    s.verdict = runVerdict(run).verdict;
+  return s;
+}
+var PERIOD_MS = { day: 864e5, week: 7 * 864e5, month: 30 * 864e5 };
+
 // shared/deliver.ts
 var MAX_DESTINATIONS = 5;
 var BATCH_MAX_CHUNKS = 24;
@@ -2584,15 +2918,15 @@ function planBatchGroups(leaves) {
   const groups = [];
   let cur;
   for (const c of cached) {
-    const n2 = c.eventCount ?? 0;
-    if (!cur || cur.tags.length >= BATCH_MAX_CHUNKS || cur.events > 0 && cur.events + n2 > BATCH_MAX_EVENTS) {
+    const n3 = c.eventCount ?? 0;
+    if (!cur || cur.tags.length >= BATCH_MAX_CHUNKS || cur.events > 0 && cur.events + n3 > BATCH_MAX_EVENTS) {
       cur = { tags: [], earliest: c.earliest, latest: c.latest, events: 0 };
       groups.push(cur);
     }
     cur.tags.push(c.cacheTag);
     cur.earliest = Math.min(cur.earliest, c.earliest);
     cur.latest = Math.max(cur.latest, c.latest);
-    cur.events += n2;
+    cur.events += n3;
   }
   return groups;
 }
@@ -2629,9 +2963,9 @@ function deliveryProgress(dests, batches = []) {
       completed: mine.filter((b) => b.status === "completed").length,
       failed: mine.filter((b) => b.status === "failed").length,
       running: mine.filter((b) => b.status === "running").length,
-      events: mine.reduce((n2, b) => n2 + (b.events ?? 0), 0),
-      dropped: mine.reduce((n2, b) => n2 + (b.dropped ?? 0), 0),
-      partial: mine.reduce((n2, b) => n2 + (b.oldTags?.length ?? 0), 0),
+      events: mine.reduce((n3, b) => n3 + (b.events ?? 0), 0),
+      dropped: mine.reduce((n3, b) => n3 + (b.dropped ?? 0), 0),
+      partial: mine.reduce((n3, b) => n3 + (b.oldTags?.length ?? 0), 0),
       partialTags: mine.flatMap((b) => b.oldTags ?? []),
       errors: [...new Set(mine.map((b) => b.error).filter((e) => !!e))]
     };
@@ -2863,9 +3197,9 @@ function validateSetup(config, settings) {
     errors.push("The end time must be after the start time.");
   if (!(config.chunkSeconds > 0))
     errors.push("The chunk size must be greater than zero.");
-  const n2 = countChunks(config.earliest, config.latest, config.chunkSeconds);
-  if (n2 > settings.maxChunks) {
-    errors.push(`This would create ${n2.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
+  const n3 = countChunks(config.earliest, config.latest, config.chunkSeconds);
+  if (n3 > settings.maxChunks) {
+    errors.push(`This would create ${n3.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
   }
   step = 2;
   if (!(config.concurrency >= 1 && config.concurrency <= settings.maxConcurrency)) {
@@ -3038,9 +3372,9 @@ function validateSchedule(s, settings, now = Date.now() / 1e3) {
     errors.push(e);
   }
   if (s.mode === "repeat" && s.every) {
-    const n2 = countChunks(0, periodSeconds(s), s.config.chunkSeconds);
-    if (n2 > settings.maxChunks)
-      errors.push(`Each run would have ${n2.toLocaleString()} chunks; the limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or repeat more often.`);
+    const n3 = countChunks(0, periodSeconds(s), s.config.chunkSeconds);
+    if (n3 > settings.maxChunks)
+      errors.push(`Each run would have ${n3.toLocaleString()} chunks; the limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or repeat more often.`);
   }
   return errors;
 }
@@ -3139,9 +3473,9 @@ function summarize(run) {
       done++;
     if (c.status === "failed")
       failed++;
-    const n2 = c.sentCount ?? c.eventCount;
-    if (n2 !== void 0) {
-      events += n2;
+    const n3 = c.sentCount ?? c.eventCount;
+    if (n3 !== void 0) {
+      events += n3;
       hasEvents = true;
     }
   }
@@ -3170,6 +3504,7 @@ function summarize(run) {
     part: run.part,
     concurrency: run.throttle?.limit ?? run.config.concurrency,
     startAt: run.startAt,
+    stats: runStats(run),
     ...streamHoldOf(run)
   };
 }
@@ -3188,17 +3523,17 @@ function needsEngine(run) {
     return true;
   if (run.status === "paused")
     return run.chunks.some((c) => c.status === "running" || c.status === "launching");
-  if (run.streamSetup?.some((s) => s.cleanup === "pending" || s.cleanup === "running") && FINISHED.has(run.status))
+  if (run.streamSetup?.some((s) => s.cleanup === "pending" || s.cleanup === "running") && FINISHED2.has(run.status))
     return true;
-  if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED.has(run.status))
+  if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED2.has(run.status))
     return true;
-  if (run.lateCheck?.state === "running" && FINISHED.has(run.status))
+  if (run.lateCheck?.state === "running" && FINISHED2.has(run.status))
     return true;
-  if (run.lateCheck?.state === "pending" && FINISHED.has(run.status) && run.engine === "browser")
+  if (run.lateCheck?.state === "pending" && FINISHED2.has(run.status) && run.engine === "browser")
     return true;
   return run.status === "waiting_to_send" && !!run.cache?.sendRequested;
 }
-var FINISHED = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
+var FINISHED2 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
 var RunStore = class {
   constructor(kv) {
     this.kv = kv;
@@ -3428,83 +3763,6 @@ function lakeNameConflict(id, existing) {
   return void 0;
 }
 
-// shared/countCheck.ts
-function sourceCountQuery(query) {
-  return `${trimTrailingPipe(query)} | summarize n=count()`;
-}
-var CHECK_TRIES = 3;
-function deliveredCount(run, c) {
-  const d = run.config.delivery;
-  if (d === "direct")
-    return { n: c.sentCount, exact: c.sentCount !== void 0, how: "sent to Stream" };
-  if (d === "lake")
-    return { n: c.eventCount, exact: c.eventCount !== void 0, how: "in the cache" };
-  if (d === "export") {
-    const tagged = !!run.config.export?.tag;
-    return { n: c.eventCount, exact: c.eventCount !== void 0 && !c.countIsMinimum, how: tagged ? "in the dataset" : "reported written" };
-  }
-  return { n: c.eventCount, exact: c.eventCount !== void 0 && !c.maybeTruncated, how: "kept in the job" };
-}
-function compareCounts(run, chunks) {
-  let checked = 0;
-  let matched = 0;
-  let missing = 0;
-  let extra = 0;
-  let unknown = 0;
-  const mismatched = [];
-  for (const c of chunks) {
-    if (c.status !== "completed")
-      continue;
-    const src = c.check?.source;
-    const got = deliveredCount(run, c);
-    if (src === void 0 || !got.exact || got.n === void 0) {
-      unknown++;
-      continue;
-    }
-    checked++;
-    if (got.n === src)
-      matched++;
-    else {
-      mismatched.push(c.id);
-      if (src > got.n)
-        missing += src - got.n;
-      else
-        extra += got.n - src;
-    }
-  }
-  return { checked, matched, mismatched, missing, extra, unknown };
-}
-function describeCheck(cc) {
-  const n2 = (x) => (x ?? 0).toLocaleString();
-  const bad = cc.mismatched?.length ?? 0;
-  const parts = [
-    bad === 0 ? `All ${n2(cc.checked)} checked ${cc.checked === 1 ? "chunk matches" : "chunks match"} the source.` : `${bad.toLocaleString()} of ${n2(cc.checked)} checked ${cc.checked === 1 ? "chunk" : "chunks"} ${bad === 1 ? "differs" : "differ"} from the source: ${n2(cc.missing)} events missing, ${n2(cc.extra)} extra.`
-  ];
-  if (cc.unknown)
-    parts.push(`${n2(cc.unknown)} ${cc.unknown === 1 ? "chunk" : "chunks"} could not be compared exactly.`);
-  if (cc.missing)
-    parts.push("Missing events can also be late data that arrived after the chunk ran.");
-  if (cc.extra)
-    parts.push("Extra events usually mean a retried attempt was delivered twice.");
-  return parts.join(" ");
-}
-function chunksToCount(chunks) {
-  return chunks.filter((c) => c.status === "completed" && c.check?.source === void 0 && !(c.check?.error && (c.check.tries ?? 0) >= CHECK_TRIES));
-}
-var LATE_RECOUNT_MAX_MINUTES = 7 * 24 * 60;
-function lateBaseline(run, c) {
-  return c.check?.source ?? deliveredCount(run, c).n;
-}
-function chunksToRecount(chunks) {
-  return chunks.filter((c) => c.status === "completed" && c.late?.source === void 0 && !(c.late?.error && (c.late.tries ?? 0) >= CHECK_TRIES));
-}
-function describeLate(lc) {
-  const grew = lc.grew?.length ?? 0;
-  if (!grew)
-    return `No late data: all ${(lc.checked ?? 0).toLocaleString()} chunks still hold what the run counted.`;
-  return `${grew.toLocaleString()} of ${(lc.checked ?? 0).toLocaleString()} chunks gained ${(lc.lateEvents ?? 0).toLocaleString()} events after the run counted them (data that arrived late). The run did not deliver those events.`;
-}
-
 // shared/stats.ts
 var median = (xs) => {
   if (!xs.length)
@@ -3516,7 +3774,7 @@ var median = (xs) => {
 function chunkEvents(c) {
   return c.sentCount ?? c.eventCount;
 }
-function runStats(run, now) {
+function runStats2(run, now) {
   const leaves = leafChunks(run.chunks);
   const by = (s) => leaves.filter((c) => s.includes(c.status)).length;
   const completed = by(["completed"]);
@@ -3528,9 +3786,9 @@ function runStats(run, now) {
   let events = run.cache?.sendEvents ?? run.cache?.verifyCount;
   if (events === void 0) {
     for (const c of leaves) {
-      const n2 = chunkEvents(c);
-      if (n2 !== void 0)
-        events = (events ?? 0) + n2;
+      const n3 = chunkEvents(c);
+      if (n3 !== void 0)
+        events = (events ?? 0) + n3;
     }
   }
   const start = run.startedAt ?? run.createdAt;
@@ -3570,7 +3828,7 @@ function runStats(run, now) {
 }
 
 // shared/stageMessages.ts
-var n = (v) => (v ?? 0).toLocaleString("en-US");
+var n2 = (v) => (v ?? 0).toLocaleString("en-US");
 function currentStage(run) {
   switch (run.status) {
     case "completed":
@@ -3592,16 +3850,16 @@ function stageMessage(run, stage, nowMs) {
   const name = `"${run.config.name}"`;
   const leaves = leafChunks(run.chunks);
   const failed = leaves.filter((c) => c.status === "failed").length;
-  const events = runStats(run, nowMs).events;
+  const events = runStats2(run, nowMs).events;
   const lake = run.config.delivery === "lake";
   const groups = [...new Set((run.streamSetup ?? []).filter((x) => x.awaiting).map((x) => x.group))].join(", ");
   const m = {
-    started: ["info", "started", `${name} started: ${n(leaves.length)} chunks of ${run.config.chunkLabel}.`],
+    started: ["info", "started", `${name} started: ${n2(leaves.length)} chunks of ${run.config.chunkLabel}.`],
     held: ["warn", "on hold", `${name} is waiting for you: commit and deploy ${groups || "the Worker Group"} in Stream.`],
-    ready: ["warn", "ready to deliver", `${name}: cache ready, ${n(run.cache?.verifyCount)} events. Choose Deliver in Search Splitter.`],
-    delivering: ["info", "delivering", `${name}: delivering ${n(run.cache?.verifyCount)} events.`],
-    completed: ["info", "finished", lake ? `${name} delivered ${n(run.cache?.verifyCount ?? events)} events.` : `${name} finished: ${n(events)} events.`],
-    completed_with_errors: ["warn", "finished with errors", `${name} finished with errors: ${n(failed)} of ${n(leaves.length)} chunks failed.`],
+    ready: ["warn", "ready to deliver", `${name}: cache ready, ${n2(run.cache?.verifyCount)} events. Choose Deliver in Search Splitter.`],
+    delivering: ["info", "delivering", `${name}: delivering ${n2(run.cache?.verifyCount)} events.`],
+    completed: ["info", "finished", lake ? `${name} delivered ${n2(run.cache?.verifyCount ?? events)} events.` : `${name} finished: ${n2(events)} events.`],
+    completed_with_errors: ["warn", "finished with errors", `${name} finished with errors: ${n2(failed)} of ${n2(leaves.length)} chunks failed.`],
     failed: ["error", "failed", `${name} failed. Open it in Search Splitter to see why.`],
     canceled: ["info", "stopped", `${name} was stopped.`]
   };
@@ -3686,9 +3944,9 @@ async function runLateRecount(run, deps) {
       continue;
     }
     try {
-      const n2 = Number((await deps.api.results(jobId, 10)).rows[0]?.n ?? 0);
-      if (Number.isFinite(n2)) {
-        k.source = n2;
+      const n3 = Number((await deps.api.results(jobId, 10)).rows[0]?.n ?? 0);
+      if (Number.isFinite(n3)) {
+        k.source = n3;
         delete k.error;
       } else
         k.error = "The count search returned no number.";
@@ -4297,9 +4555,9 @@ async function checkCounts(run, deps) {
     }
     try {
       const { rows } = await deps.api.results(jobId, 10);
-      const n2 = Number(rows[0]?.n ?? 0);
-      if (Number.isFinite(n2)) {
-        k.source = n2;
+      const n3 = Number(rows[0]?.n ?? 0);
+      if (Number.isFinite(n3)) {
+        k.source = n3;
         delete k.error;
       } else
         k.error = "The count search returned no number.";
@@ -4385,12 +4643,12 @@ async function settleCount(run, deps, query, what) {
   const byTag = /* @__PURE__ */ new Map();
   let total = 0;
   for (const r of rows) {
-    const n2 = Number(r.n);
-    if (!Number.isFinite(n2))
+    const n3 = Number(r.n);
+    if (!Number.isFinite(n3))
       continue;
     const tag = String(r.sc_try ?? "");
-    byTag.set(tag, (byTag.get(tag) ?? 0) + n2);
-    total += n2;
+    byTag.set(tag, (byTag.get(tag) ?? 0) + n3);
+    total += n3;
   }
   if (cache.verifyCount !== total || cache.verifyStableAt === void 0) {
     if (cache.verifyCount !== total) {
@@ -4473,7 +4731,7 @@ async function verifyCache(run, deps) {
   const { byTag, total } = counts;
   const short = leaves.filter((c) => c.cacheTag && c.writtenCount !== void 0 && (byTag.get(c.cacheTag) ?? 0) < c.writtenCount);
   if (short.length) {
-    const missing = short.reduce((n2, c) => n2 + c.writtenCount - (byTag.get(c.cacheTag) ?? 0), 0);
+    const missing = short.reduce((n3, c) => n3 + c.writtenCount - (byTag.get(c.cacheTag) ?? 0), 0);
     const msg = `The cache shows ${missing.toLocaleString()} fewer events than ${short.length === 1 ? `chunk ${short[0].id}` : `${short.length} chunks`} reported writing.`;
     if (now - (cache.verifyStartedAt ?? now) > VERIFY_DEADLINE_MS) {
       verifyFailedOrWait(run, now, `${msg} Check the cache dataset before sending.`, true);
@@ -4906,8 +5164,8 @@ async function deliverAll(run, deps) {
   if (cache.deliveries.some((b) => b.status === "pending" || b.status === "running"))
     return;
   const progress = deliveryProgress(dests, cache.deliveries);
-  cache.sendEvents = progress.reduce((n2, p) => n2 + p.events, 0);
-  cache.sendDropped = progress.reduce((n2, p) => n2 + p.dropped, 0);
+  cache.sendEvents = progress.reduce((n3, p) => n3 + p.events, 0);
+  cache.sendDropped = progress.reduce((n3, p) => n3 + p.dropped, 0);
   for (const p of progress) {
     log(
       run,
@@ -4937,12 +5195,6 @@ function sendFailed(run, now, reason) {
   log(run, now, "error", cache.error);
 }
 
-// shared/validate.ts
-function refreshableChunks(run) {
-  const d = run.config.delivery;
-  return leafChunks(run.chunks).filter((c) => c.status === "completed" && !!c.jobId).filter((c) => d === "direct" ? c.sentCount === void 0 : d === "export" ? c.sentCount === void 0 && c.eventCount === void 0 : d === "search" ? c.eventCount === void 0 : false).map((c) => c.id);
-}
-
 // shared/engine/refresh.ts
 var REFRESH_MAX_CHUNKS = 200;
 async function refreshCounts(run, deps) {
@@ -4967,13 +5219,13 @@ async function refreshCounts(run, deps) {
         c.eventCount ??= m.sent;
       } else if (d === "export") {
         if (run.config.export?.tee) {
-          const n2 = await deps.api.resultCount(c.jobId);
-          if (n2 === void 0) {
+          const n3 = await deps.api.resultCount(c.jobId);
+          if (n3 === void 0) {
             missing++;
             continue;
           }
-          c.eventCount = n2;
-          c.sentCount = n2;
+          c.eventCount = n3;
+          c.sentCount = n3;
         } else {
           const m = await deps.api.exportStats(c.jobId);
           if (m?.sent === void 0) {
@@ -4985,12 +5237,12 @@ async function refreshCounts(run, deps) {
           c.eventCount = m.sent;
         }
       } else {
-        const n2 = await deps.api.resultCount(c.jobId);
-        if (n2 === void 0) {
+        const n3 = await deps.api.resultCount(c.jobId);
+        if (n3 === void 0) {
           missing++;
           continue;
         }
-        c.eventCount = n2;
+        c.eventCount = n3;
       }
     } catch {
       missing++;
@@ -5113,18 +5365,18 @@ async function applyCommand(input, cmd, deps) {
       break;
     }
     case "retry": {
-      let n2 = 0;
+      let n3 = 0;
       for (const c of run.chunks) {
         if (c.status === "failed" || c.status === "canceled" || c.status === "pending" || c.status === "launching") {
           resetChunk(c);
-          n2++;
+          n3++;
         }
       }
       if (run.cache) {
         for (const k of ["create", "verify"])
           if (run.cache[k] !== "completed" && run.cache[k] !== "skipped")
             run.cache[k] = "pending";
-        if (n2 > 0 && run.cache.verify !== "skipped") {
+        if (n3 > 0 && run.cache.verify !== "skipped") {
           run.cache.verify = "pending";
           delete run.cache.verifyCount;
           delete run.cache.verifyStableAt;
@@ -5138,7 +5390,7 @@ async function applyCommand(input, cmd, deps) {
       delete run.countCheck;
       clearLateCheck(run);
       reactivateRouting(run);
-      log(run, now, "info", n2 ? `Retrying ${n2} unfinished ${n2 === 1 ? "chunk" : "chunks"}.` : "Resuming.");
+      log(run, now, "info", n3 ? `Retrying ${n3} unfinished ${n3 === 1 ? "chunk" : "chunks"}.` : "Resuming.");
       break;
     }
     case "retryFailed": {
@@ -5163,6 +5415,41 @@ async function applyCommand(input, cmd, deps) {
       delete run.countCheck;
       clearLateCheck(run);
       log(run, now, "info", `Retrying ${failed.length} failed ${failed.length === 1 ? "chunk" : "chunks"}.`);
+      break;
+    }
+    case "rerunChunks": {
+      const want = new Set(cmd.chunkIds ?? []);
+      const pick = leafChunks(run.chunks).filter((c) => want.has(c.id) && (c.status === "completed" || c.status === "failed" || c.status === "canceled"));
+      if (!pick.length)
+        break;
+      if (run.config.delivery === "lake" && run.cache?.send === "completed") {
+        log(run, now, "warn", `Re-run of ${pick.map((c) => c.id).join(", ")} refused: this run's cache was already sent, and sending again would send every chunk twice. Start a new run for the window instead.`);
+        break;
+      }
+      for (const c of pick) {
+        if (c.jobId)
+          c.lastJobId = c.jobId;
+        const reruns = (c.reruns ?? 0) + (c.status === "completed" ? 1 : 0);
+        resetChunk(c);
+        if (reruns)
+          c.reruns = reruns;
+      }
+      if (run.cache && run.cache.verify !== "skipped") {
+        run.cache.verify = "pending";
+        delete run.cache.verifyCount;
+        delete run.cache.verifyStableAt;
+        delete run.cache.error;
+      }
+      if (run.status !== "running" && run.status !== "paused") {
+        run.status = "running";
+        delete run.finishedAt;
+        delete run.alerted;
+        reactivateRouting(run);
+      }
+      delete run.countCheck;
+      clearLateCheck(run);
+      const writes = run.config.delivery === "direct" || run.config.delivery === "export";
+      log(run, now, writes ? "warn" : "info", `Re-running ${pick.map((c) => c.id).join(", ")}${cmd.by ? ` (asked by ${cmd.by})` : ""} from Validation.${writes ? ` Events these chunks already ${run.config.delivery === "export" ? "wrote to the dataset" : "sent"} will arrive a second time.` : ""}`);
       break;
     }
     case "send": {
@@ -5194,7 +5481,7 @@ async function applyCommand(input, cmd, deps) {
     case "cleanupStream": {
       if (!TERMINAL.has(run.status))
         break;
-      let n2 = 0;
+      let n3 = 0;
       for (const x of run.streamSetup ?? []) {
         if (x.shared) {
           if (cmd.cleanupMode && x.state === "ready" && (x.cleanup === "skipped" || x.cleanup === "failed")) {
@@ -5202,7 +5489,7 @@ async function applyCommand(input, cmd, deps) {
             x.cleanupMode = cmd.cleanupMode;
             delete x.error;
             routingRetryDone(x);
-            n2++;
+            n3++;
           }
           continue;
         }
@@ -5212,24 +5499,24 @@ async function applyCommand(input, cmd, deps) {
             x.cleanupMode = cmd.cleanupMode;
           delete x.error;
           routingRetryDone(x);
-          n2++;
+          n3++;
         }
       }
-      if (n2)
+      if (n3)
         log(run, now, "info", `Stream Route cleanup requested by ${cmd.by ?? "user"}.`);
       break;
     }
     case "checkCleanup": {
       if (!TERMINAL.has(run.status))
         break;
-      let n2 = 0;
+      let n3 = 0;
       for (const x of run.streamSetup ?? []) {
         if (!x.cleanupUncommitted || x.cleanup !== "completed")
           continue;
         watchCleanup(x, now, true);
-        n2++;
+        n3++;
       }
-      if (n2)
+      if (n3)
         log(run, now, "info", `Check for the Stream cleanup's commit and deploy requested by ${cmd.by ?? "user"}.`);
       break;
     }
@@ -5546,10 +5833,10 @@ async function onRequest(request, context) {
       passes++;
       const offset = (Math.floor(started / 6e4) + passes) % ids.length;
       for (const id of [...ids.slice(offset), ...ids.slice(0, offset)]) {
-        if (budget.remaining < 6)
+        if (budget.remaining < 6 + HEALTH_WRITE_CALLS)
           break;
         try {
-          const run = await driveRun(id, { api, store, engine: "backend", canSpend: (n2) => budget.remaining - n2 >= 4 });
+          const run = await driveRun(id, { api, store, engine: "backend", canSpend: (n3) => budget.remaining - n3 >= 4 + HEALTH_WRITE_CALLS });
           driven++;
           const why = run && waitingReason(run, Date.now());
           if (why)
