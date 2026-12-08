@@ -4356,6 +4356,81 @@ async function postStageMessage(run, deps) {
   }
 }
 
+// shared/searchLoad.ts
+var QUEUED_AFTER_MS = 3e4;
+var QUEUE_NOTICE_MS = 6e4;
+var LOAD_CHECK_MS = 2 * 6e4;
+var LOAD_CHECK_JOBS = 100;
+var QUEUED_STATUSES = /* @__PURE__ */ new Set(["queued", "pending", "waiting"]);
+function isQueuedSearch(c, now) {
+  if (c.status !== "running" || !c.jobId)
+    return false;
+  const s = (c.jobStatus ?? "").toLowerCase();
+  if (QUEUED_STATUSES.has(s))
+    return true;
+  return (s === "new" || s === "") && c.startedAt !== void 0 && now - c.startedAt >= QUEUED_AFTER_MS;
+}
+function queuedCount(run, now) {
+  return run.chunks.filter((c) => isQueuedSearch(c, now)).length;
+}
+function otherSearches(jobs, mine) {
+  let outside = 0;
+  let outsideQueued = 0;
+  let app = 0;
+  const users = /* @__PURE__ */ new Set();
+  for (const j of jobs) {
+    if (!j.id || mine.has(j.id) || isTerminalJobStatus(j.status))
+      continue;
+    if (j.appOwned) {
+      app++;
+      continue;
+    }
+    outside++;
+    if (QUEUED_STATUSES.has(j.status.toLowerCase()) || j.status === "new" && !j.started)
+      outsideQueued++;
+    const who = j.displayUser ?? j.user;
+    if (who)
+      users.add(who);
+  }
+  return { outside, outsideQueued, app, users: [...users].slice(0, 5) };
+}
+var plural = (n3, one, many = `${one}es`) => `${n3.toLocaleString("en-US")} ${n3 === 1 ? one : many}`;
+function loadText(load, concurrency) {
+  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
+  if (load.outside !== void 0) {
+    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
+  }
+  parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
+  return parts.join(" ");
+}
+async function trackSearchLoad(run, now, api, canSpend) {
+  const queued = queuedCount(run, now);
+  const prev = run.load;
+  if (!queued) {
+    if (!prev)
+      return void 0;
+    delete run.load;
+    return prev.noticedAt ? { level: "info", message: "The run's searches are no longer waiting in the Cribl Search queue." } : void 0;
+  }
+  const load = { ...prev ?? { since: now }, queued };
+  run.load = load;
+  if (now - load.since < QUEUE_NOTICE_MS)
+    return void 0;
+  if ((!load.checkedAt || now - load.checkedAt >= LOAD_CHECK_MS) && (!canSpend || canSpend(1))) {
+    load.checkedAt = now;
+    try {
+      const { items } = await api.listJobs({ limit: LOAD_CHECK_JOBS });
+      const mine = new Set(run.chunks.flatMap((c) => c.jobId ? [c.jobId] : []));
+      Object.assign(load, otherSearches(items, mine));
+    } catch {
+    }
+  }
+  if (load.noticedAt)
+    return void 0;
+  load.noticedAt = now;
+  return { level: "warn", message: loadText(load, run.config.concurrency) };
+}
+
 // shared/engine/late.ts
 function scheduleLateRecount(run, status, now) {
   const minutes = Math.min(run.config.lateRecountMinutes ?? 0, LATE_RECOUNT_MAX_MINUTES);
@@ -4903,6 +4978,12 @@ async function stepRun(input, deps) {
       if (run.status === "running" && run.cache && newEngineDestinations(run.config.lake?.destinations).length)
         await requestDestinationEngines(run, deps);
       await pollChunks(run, deps);
+      if (run.status === "running" || run.status === "paused") {
+        const note2 = await trackSearchLoad(run, deps.now(), deps.api, deps.canSpend);
+        if (note2)
+          log(run, deps.now(), note2.level, note2.message);
+      } else
+        delete run.load;
       if (run.config.adaptive)
         adaptChunks(run, now);
       if (run.engine === deps.engine && run.status === "running")
@@ -5826,10 +5907,19 @@ async function applyCommand(input, cmd, deps) {
     case "resize": {
       const parts = [];
       if (cmd.concurrency && cmd.concurrency >= 1 && cmd.concurrency !== run.config.concurrency) {
+        const was = run.config.concurrency;
         run.config.concurrency = Math.floor(cmd.concurrency);
         if (run.throttle && run.throttle.limit > run.config.concurrency)
           delete run.throttle;
-        parts.push(`${run.config.concurrency} at a time`);
+        if (run.flow) {
+          run.flow.limit = Math.min(run.flow.limit, run.config.concurrency);
+          if (run.config.concurrency > was)
+            run.flow.limit = run.config.concurrency;
+          run.flow.rates = {};
+          delete run.flow.holdUntil;
+        }
+        const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
+        parts.push(`${run.config.concurrency} at a time (was ${was})${inFlight > run.config.concurrency ? `; the ${inFlight} searches running now finish first, and new ones start only while fewer than ${run.config.concurrency} are running` : run.config.concurrency > was && run.status === "running" ? "; more searches start at the next step" : ""}`);
       }
       if (cmd.chunkSeconds && cmd.chunkSeconds > 0 && cmd.chunkSeconds !== run.config.chunkSeconds) {
         if (run.config.source) {

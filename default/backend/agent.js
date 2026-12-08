@@ -1098,6 +1098,18 @@ function filePaths(nodes, prefix = "") {
   });
 }
 
+// shared/searchLoad.ts
+var LOAD_CHECK_MS = 2 * 6e4;
+var plural = (n2, one, many = `${one}es`) => `${n2.toLocaleString("en-US")} ${n2 === 1 ? one : many}`;
+function loadText(load, concurrency) {
+  const parts = [`${plural(load.queued, "search")} of this run ${load.queued === 1 ? "is" : "are"} waiting in the Cribl Search queue instead of running, so ${load.queued === 1 ? "it holds a slot" : "they hold slots"} of the run's ${concurrency} at a time without doing work.`];
+  if (load.outside !== void 0) {
+    parts.push(load.outside ? `Cribl Search is also running ${plural(load.outside, "other search", "other searches")} from outside this app${load.users?.length ? ` (${load.users.join(", ")})` : ""}${load.outsideQueued ? `, ${load.outsideQueued.toLocaleString("en-US")} of them queued too` : ""}${load.app ? `, and ${plural(load.app, "search", "searches")} from other runs of this app` : ""}.` : load.app ? `Other runs of this app have ${plural(load.app, "search", "searches")} going; nothing else visible to the app is running.` : "No other unfinished searches are visible to the app, so the queue is probably this run alone: its parallel searches at a time is above what your Usage Group allows.");
+  }
+  parts.push("To get going again: lower Parallel searches at a time (running searches are not interrupted), pause the run until the other searches finish, or wait; the queued searches start as slots free up.");
+  return parts.join(" ");
+}
+
 // shared/chunking.ts
 function chunkLabel(amount, unit) {
   const singular = unit.slice(0, -1);
@@ -2626,13 +2638,16 @@ function startAdvice(p) {
   const capacity = p.limit ?? Math.max(p.settingsMax, p.concurrency);
   const capacityFrom = p.limit ? "usage group" : "settings";
   const newSearches = p.runs * p.concurrency;
-  const peak = p.active.searches + newSearches;
+  const outside = p.outside ?? 0;
+  const peak = p.active.searches + outside + newSearches;
   const lines = [];
   const cap = `${capacity} searches at a time (${capacityFrom === "usage group" ? "your Usage Group limit" : "Settings' most parallel searches at a time; the app could not read your Usage Group's limit"})`;
   if (p.active.runs) {
     const now = p.active.runningNow;
     lines.push(`${p.active.runs} ${p.active.runs === 1 ? "run is" : "runs are"} going, set to use up to ${p.active.searches} ${p.active.searches === 1 ? "search" : "searches"} at a time${now !== void 0 ? `; ${now} ${now === 1 ? "search is" : "searches are"} running right now` : ""}.`);
   }
+  if (outside)
+    lines.push(`Cribl Search is also running ${outside} ${outside === 1 ? "search" : "searches"} from outside this app (people, dashboards, scheduled searches), which count against the same limits.`);
   if (peak <= capacity) {
     if (p.runs > 1) {
       lines.push(`All ${p.runs} together would use about ${peak} searches at a time, within ${cap}.`);
@@ -2642,13 +2657,13 @@ function startAdvice(p) {
     lines.push(`Starting now uses about ${peak} searches at a time, within ${cap}.`);
     return { mode: "parallel", peak, capacity, capacityFrom, lines };
   }
-  const fitTogether = Math.max(0, Math.floor((capacity - p.active.searches) / Math.max(1, p.concurrency)));
+  const fitTogether = Math.max(0, Math.floor((capacity - p.active.searches - outside) / Math.max(1, p.concurrency)));
   lines.push(`Everything at once would need about ${peak} searches at a time, more than ${cap}. Cribl would queue or refuse the extra searches, and the app would slow down to match.`);
   if (p.runs > 1 && fitTogether >= 2) {
     lines.push(`About ${fitTogether} of these runs fit at a time. Staggered starts spread the load; back to back is gentlest.`);
     return { mode: "staggered", staggerMinutes: 15, peak, capacity, capacityFrom, lines };
   }
-  lines.push(p.runs > 1 ? "Run them back to back." : "Start it after the current runs finish, or lower its parallel searches at a time.");
+  lines.push(p.runs > 1 ? "Run them back to back." : `Start it after the current ${outside ? "searches" : "runs"} finish, or lower its parallel searches at a time.`);
   return { mode: "sequential", peak, capacity, capacityFrom, lines };
 }
 async function searchCapacity(api, user) {
@@ -3573,10 +3588,19 @@ async function applyCommand(input, cmd, deps2) {
     case "resize": {
       const parts = [];
       if (cmd.concurrency && cmd.concurrency >= 1 && cmd.concurrency !== run.config.concurrency) {
+        const was = run.config.concurrency;
         run.config.concurrency = Math.floor(cmd.concurrency);
         if (run.throttle && run.throttle.limit > run.config.concurrency)
           delete run.throttle;
-        parts.push(`${run.config.concurrency} at a time`);
+        if (run.flow) {
+          run.flow.limit = Math.min(run.flow.limit, run.config.concurrency);
+          if (run.config.concurrency > was)
+            run.flow.limit = run.config.concurrency;
+          run.flow.rates = {};
+          delete run.flow.holdUntil;
+        }
+        const inFlight = run.chunks.filter((c) => c.status === "running" || c.status === "launching").length;
+        parts.push(`${run.config.concurrency} at a time (was ${was})${inFlight > run.config.concurrency ? `; the ${inFlight} searches running now finish first, and new ones start only while fewer than ${run.config.concurrency} are running` : run.config.concurrency > was && run.status === "running" ? "; more searches start at the next step" : ""}`);
       }
       if (cmd.chunkSeconds && cmd.chunkSeconds > 0 && cmd.chunkSeconds !== run.config.chunkSeconds) {
         if (run.config.source) {
@@ -4393,12 +4417,12 @@ function recommendEngineSize(input) {
 }
 function fmtSpan(sec) {
   const h = sec / 3600;
-  const plural = (n2, unit) => `${n2} ${unit}${n2 === 1 ? "" : "s"}`;
+  const plural2 = (n2, unit) => `${n2} ${unit}${n2 === 1 ? "" : "s"}`;
   if (h < 1)
-    return plural(Math.max(1, Math.round(sec / 60)), "minute");
+    return plural2(Math.max(1, Math.round(sec / 60)), "minute");
   if (h < 48)
-    return plural(Math.round(h), "hour");
-  return plural(Math.round(h / 24), "day");
+    return plural2(Math.round(h), "hour");
+  return plural2(Math.round(h / 24), "day");
 }
 
 // shared/agent/spec.ts
@@ -5238,6 +5262,7 @@ var AGENT_TOOLS = [
         countCheck: run.countCheck ? { state: run.countCheck.state, mismatchedChunks: run.countCheck.mismatched, missing: run.countCheck.missing, extra: run.countCheck.extra } : void 0,
         startsAt: run.startAt && run.startAt > now ? new Date(run.startAt).toISOString() : void 0,
         throttled: run.throttle ? `Launching at most ${run.throttle.limit} at a time after Cribl throttled searches.` : void 0,
+        searchQueue: run.load?.noticedAt ? loadText(run.load, run.config.concurrency) : void 0,
         throughputTuning: run.flow ? `Running ${run.flow.limit} of up to ${run.config.concurrency} parallel searches at a time${run.flow.holdUntil ? " (held after more chunks stopped helping)" : ""}. Events per minute measured: ${Object.entries(run.flow.rates).map(([l, r]) => `${l} at a time ${Math.round(r)}`).join(", ") || "none yet"}.` : void 0,
         stalledChunks: run.chunks.filter((c) => c.stalls).length || void 0,
         log: run.log.slice(-10).map((l) => `${new Date(l.at).toISOString()} ${l.level}: ${l.message}`),
