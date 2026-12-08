@@ -43,6 +43,9 @@ function assertAppId(id, what, action = "change") {
 }
 
 // shared/billy.ts
+function agentRequest(messages, sessionId, turnId) {
+  return { messages, sessionId, turnId, stream: false, context: { resources: { availableDatasets: [] }, files: {} }, tools: [] };
+}
 function xContext(appId) {
   const json2 = JSON.stringify({ uiMode: "search", app: { id: appId } });
   return btoa(json2);
@@ -74,17 +77,32 @@ function replyText(body) {
       return one;
   } catch {
   }
-  let out = "";
+  let last = "";
+  let deltas = "";
+  let parsed = false;
   for (const raw of t.split("\n")) {
     const line = raw.replace(/^data:\s*/, "").trim();
     if (!line || line === "[DONE]")
       continue;
+    let o;
     try {
-      out += pick(JSON.parse(line)) ?? "";
+      o = JSON.parse(line);
     } catch {
+      continue;
     }
+    parsed = true;
+    const role = o?.role;
+    if (role === "tool" || o?.tool_calls)
+      continue;
+    const v = pick(o);
+    if (!v)
+      continue;
+    if (role === "assistant")
+      last = v;
+    else if (role === void 0)
+      deltas += v;
   }
-  return out || t;
+  return last || deltas || (parsed ? "" : t);
 }
 function cleanKql(text) {
   let k = text.trim();
@@ -871,7 +889,7 @@ var CriblApi = class {
     const res = await this.call(`/ai/q/agents/${encodeURIComponent(agent)}`, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, application/x-ndjson, text/event-stream", "x-context": xContext(appId) },
-      body: JSON.stringify({ messages, sessionId, turnId: newUuid(), stream: false, tools: [] }),
+      body: JSON.stringify(agentRequest(messages, sessionId, newUuid())),
       signal
     });
     if (!res.ok)
@@ -1441,8 +1459,48 @@ var NOTIFY_TYPES = {
   bulletin_message: "System Messages"
 };
 var SYSTEM_MESSAGES_TARGET = "system_notifications";
-var ALERT_MESSAGE = "Search Splitter: {{resultSet[0].message}}";
 var ALERT_SUBJECT = "Search Splitter";
+function plain(s) {
+  return s.replace(/\{\{|\}\}/g, "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+}
+var STATUS_WORD = {
+  completed: "finished",
+  failed: "failed",
+  completed_with_errors: "finished with errors",
+  canceled: "was stopped",
+  test: "test alert"
+};
+var DELIVERY_WORD = { direct: "Direct to Stream", lake: "Lake cache", search: "Search only" };
+function deliveryWord(c) {
+  if (c.delivery === "export")
+    return `${c.export?.kind === "search" ? "Export to Lakehouse" : "Export to Lake"}${c.export?.datasetId ? ` (${c.export.datasetId})` : ""}`;
+  return DELIVERY_WORD[c.delivery] ?? c.delivery;
+}
+function alertText(run, override = {}) {
+  const leaves = run.chunks.filter((c) => c.status !== "split");
+  const done = leaves.filter((c) => c.status === "completed").length;
+  const failed = leaves.filter((c) => c.status === "failed").length;
+  const status = override.status ?? run.status;
+  const name = plain(run.config.name) || "Run";
+  const line = plain(override.message ?? alertMessage({ status: run.status, config: { ...run.config, name } }, done, leaves.length, failed));
+  const word = STATUS_WORD[status] ?? status.replaceAll("_", " ");
+  if (status === "test") {
+    return { message: `${ALERT_SUBJECT}: ${line}`, subject: `${ALERT_SUBJECT}: test alert`, body: `${line}
+No run was involved.` };
+  }
+  const body = [
+    line,
+    `Chunks: ${done} of ${leaves.length} done${failed ? `, ${failed} failed` : ""}.`,
+    `Delivery: ${deliveryWord(run.config)}.`,
+    `Run id: ${run.id}.`,
+    "Open Search Splitter, Runs, for details."
+  ].join("\n");
+  return { message: `${ALERT_SUBJECT}: ${line}`, subject: `${ALERT_SUBJECT}: "${name}" ${word}`, body };
+}
+function alertTargets(targets) {
+  const isBell = (t) => t.id === SYSTEM_MESSAGES_TARGET || t.type === "bulletin_message";
+  return targets.some((t) => !isBell(t)) ? targets.filter((t) => !isBell(t)) : targets;
+}
 function fnv(s) {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
@@ -1534,19 +1592,18 @@ function alertSavedSearch(alert, runName, nowMs) {
     schedule: { enabled: true, cronSchedule: onceCron(alertFireAt(nowMs)), tz: "UTC", jitterPercent: 0, keepLastN: 1, notifications: { disabled: false } }
   };
 }
-function alertNotification(t, alert) {
+function alertNotification(t, alert, text) {
   const savedQueryId = alertSavedSearchId(alert);
-  const message = ALERT_MESSAGE;
   const to = normalizeRecipients(t.to);
   return {
     id: alertNotificationId(t, alert),
     condition: "search",
     disabled: false,
-    conf: { savedQueryId, triggerType: "resultsCount", triggerComparator: ">", triggerCount: 0, message },
+    conf: { savedQueryId, triggerType: "resultsCount", triggerComparator: ">", triggerCount: 0, message: text.message },
     targets: [t.id],
-    // includeResults off: the message names one field, so no result table is attached or inlined.
+    // includeResults off: the text is already in the message, so no result table is attached or inlined.
     targetConfigs: [
-      t.type === "smtp" ? { id: t.id, conf: { includeResults: false, emailRecipient: { to }, subject: ALERT_SUBJECT, body: message } } : { id: t.id, conf: { includeResults: false } }
+      t.type === "smtp" ? { id: t.id, conf: { includeResults: false, emailRecipient: { to }, subject: text.subject, body: text.body } } : { id: t.id, conf: { includeResults: false } }
     ]
   };
 }
@@ -1772,9 +1829,10 @@ async function queueAlert(api, run, targets, nowMs, override, mark) {
   }
   const ready = [];
   const problems = [];
-  for (const t of targets) {
+  const text = alertText(run, override);
+  for (const t of alertTargets(targets)) {
     try {
-      await api.createSavedSearchNotification(savedId, alertNotification(t, alert));
+      await api.createSavedSearchNotification(savedId, alertNotification(t, alert, text));
       ready.push(t);
     } catch (e) {
       problems.push(`${describeTarget(t)}: ${errMessage(e)}${notifyHint(e)}`);
@@ -3428,7 +3486,7 @@ function stageMessage(run, stage, nowMs) {
 }
 function alertCovers(run, stage) {
   const a = run.config.alert;
-  if (!a?.notify?.some((t) => t.id === SYSTEM_MESSAGES_TARGET))
+  if (!a?.notify?.length)
     return false;
   if (stage === "ready")
     return alertEvents(a).includes("cache_ready");

@@ -45,6 +45,9 @@ function assertAppId(id, what, action = "change") {
 }
 
 // shared/billy.ts
+function agentRequest(messages, sessionId, turnId) {
+  return { messages, sessionId, turnId, stream: false, context: { resources: { availableDatasets: [] }, files: {} }, tools: [] };
+}
 function xContext(appId) {
   const json2 = JSON.stringify({ uiMode: "search", app: { id: appId } });
   return btoa(json2);
@@ -76,17 +79,32 @@ function replyText(body) {
       return one;
   } catch {
   }
-  let out = "";
+  let last = "";
+  let deltas = "";
+  let parsed = false;
   for (const raw of t2.split("\n")) {
     const line = raw.replace(/^data:\s*/, "").trim();
     if (!line || line === "[DONE]")
       continue;
+    let o;
     try {
-      out += pick(JSON.parse(line)) ?? "";
+      o = JSON.parse(line);
     } catch {
+      continue;
     }
+    parsed = true;
+    const role = o?.role;
+    if (role === "tool" || o?.tool_calls)
+      continue;
+    const v = pick(o);
+    if (!v)
+      continue;
+    if (role === "assistant")
+      last = v;
+    else if (role === void 0)
+      deltas += v;
   }
-  return out || t2;
+  return last || deltas || (parsed ? "" : t2);
 }
 function cleanKql(text) {
   let k = text.trim();
@@ -873,7 +891,7 @@ var CriblApi = class {
     const res = await this.call(`/ai/q/agents/${encodeURIComponent(agent)}`, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, application/x-ndjson, text/event-stream", "x-context": xContext(appId) },
-      body: JSON.stringify({ messages, sessionId, turnId: newUuid(), stream: false, tools: [] }),
+      body: JSON.stringify(agentRequest(messages, sessionId, newUuid())),
       signal
     });
     if (!res.ok)
@@ -1458,7 +1476,24 @@ function checkCriblHttp(input) {
   return { state: "ok", port, text: `Cribl HTTP Source ${CRIBL_HTTP_ID} is on${at} and sends to Routes.` };
 }
 function pickableOutputs(outputs) {
-  return outputs.filter((o) => typeof o.id === "string" && o.type !== "default" && o.type !== "router" && (!String(o.id).startsWith(ROUTE_PREFIX) || String(o.id).startsWith(LAKE_OUTPUT_PREFIX))).map((o) => ({ id: String(o.id), type: String(o.type ?? "") })).sort((a, b) => a.id.localeCompare(b.id));
+  return outputs.filter((o) => typeof o.id === "string" && o.type !== "default" && o.type !== "router" && (!String(o.id).startsWith(ROUTE_PREFIX) || String(o.id).startsWith(LAKE_OUTPUT_PREFIX))).map((o) => {
+    const format = objectStoreFormat(o);
+    return { id: String(o.id), type: String(o.type ?? ""), ...format ? { format } : {} };
+  }).sort((a, b) => a.id.localeCompare(b.id));
+}
+var OBJECT_STORE_TYPES = {
+  s3: "Amazon S3",
+  azure_blob: "Azure Blob Storage",
+  google_cloud_storage: "Google Cloud Storage",
+  minio: "MinIO",
+  exabeam: "Exabeam",
+  cribl_s3: "S3"
+};
+function objectStoreFormat(o) {
+  if (!OBJECT_STORE_TYPES[String(o.type ?? "")])
+    return void 0;
+  const f = String(o.format ?? "json").toLowerCase();
+  return f === "raw" || f === "parquet" ? f : "json";
 }
 function routeFilter(marker) {
   return `__inputId=='${CRIBL_HTTP_INPUT}' && ${MARKER_FIELD}=='${marker}'`;
