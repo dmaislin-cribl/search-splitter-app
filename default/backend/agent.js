@@ -83,12 +83,12 @@ function replyText(body) {
   let deltas = "";
   let parsed = false;
   for (const raw of t2.split("\n")) {
-    const line = raw.replace(/^data:\s*/, "").trim();
-    if (!line || line === "[DONE]")
+    const line2 = raw.replace(/^data:\s*/, "").trim();
+    if (!line2 || line2 === "[DONE]")
       continue;
     let o;
     try {
-      o = JSON.parse(line);
+      o = JSON.parse(line2);
     } catch {
       continue;
     }
@@ -183,8 +183,8 @@ function retryAfterMs(v, now = Date.now()) {
 function parseResults(text) {
   const rows = [];
   let total;
-  for (const line of text.split("\n")) {
-    const t2 = line.trim();
+  for (const line2 of text.split("\n")) {
+    const t2 = line2.trim();
     if (!t2)
       continue;
     const obj = JSON.parse(t2);
@@ -1098,6 +1098,72 @@ function filePaths(nodes, prefix = "") {
   });
 }
 
+// shared/chunking.ts
+function chunkLabel(amount, unit) {
+  const singular = unit.slice(0, -1);
+  return `${amount} ${amount === 1 ? singular : unit}`;
+}
+function countChunks(earliest, latest, size) {
+  if (!(size > 0) || !(latest > earliest))
+    return 0;
+  return Math.ceil((latest - earliest) / size);
+}
+function planChunks(earliest, latest, size) {
+  const n2 = countChunks(earliest, latest, size);
+  const chunks = [];
+  for (let i = 0; i < n2; i++) {
+    const start = earliest + i * size;
+    chunks.push({
+      id: `c${i + 1}`,
+      earliest: start,
+      latest: Math.min(start + size, latest),
+      status: "pending",
+      attempts: 0
+    });
+  }
+  return chunks;
+}
+function leafChunks(chunks) {
+  return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
+}
+function isUnstarted(c) {
+  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId;
+}
+function replanUnstarted(chunks, size, prefix) {
+  if (!(size > 0))
+    return { chunks, removed: 0, added: 0 };
+  const leaves = leafChunks(chunks);
+  const stretches = [];
+  let cur;
+  for (const c of leaves) {
+    if (isUnstarted(c) && cur && cur.latest === c.earliest) {
+      cur.latest = c.latest;
+      cur.ids.add(c.id);
+    } else if (isUnstarted(c)) {
+      cur = { earliest: c.earliest, latest: c.latest, ids: /* @__PURE__ */ new Set([c.id]) };
+      stretches.push(cur);
+    } else
+      cur = void 0;
+  }
+  const drop = new Set(stretches.flatMap((s) => [...s.ids]));
+  const taken = new Set(chunks.map((c) => c.id));
+  let n2 = 0;
+  const nextId = () => {
+    let id;
+    do
+      id = `${prefix}${++n2}`;
+    while (taken.has(id));
+    taken.add(id);
+    return id;
+  };
+  const added = [];
+  for (const s of stretches)
+    for (const c of planChunks(s.earliest, s.latest, size))
+      added.push({ ...c, id: nextId() });
+  const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
+  return { chunks: out, removed: drop.size, added: added.length };
+}
+
 // shared/types.ts
 var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", "xlarge", "2xlarge"];
 var ENGINE_SIZE_INFO = {
@@ -1456,111 +1522,16 @@ function sizeQuery(query) {
 var DS_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[A-Za-z0-9_*-]+)`;
 var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+dataset\s*=\s*${DS_VALUE})+\s*\)`, "i");
 
-// shared/partitions.ts
-var UNIT_RANK = { none: 0, year: 1, month: 2, day: 3, hour: 4, minute: 5 };
-var DIRECTIVE_UNIT = {
-  Y: "year",
-  y: "year",
-  G: "year",
-  m: "month",
-  b: "month",
-  B: "month",
-  h: "month",
-  d: "day",
-  e: "day",
-  j: "day",
-  F: "day",
-  D: "day",
-  x: "day",
-  H: "hour",
-  I: "hour",
-  k: "hour",
-  l: "hour",
-  M: "minute",
-  R: "minute",
-  T: "minute",
-  S: "minute",
-  s: "minute",
-  Q: "minute",
-  c: "minute"
-};
-function finer(a, b) {
-  return UNIT_RANK[b] > UNIT_RANK[a] ? b : a;
-}
-function parsePartitionPath(path) {
-  if (!path || !path.trim())
-    return void 0;
-  let timeUnit = "none";
-  let timeKey;
-  const fields = [];
-  for (const m of path.matchAll(/(?:([A-Za-z_][\w-]*)=)?\$\{([^}]*)\}/g)) {
-    const [, outerKey, tok] = m;
-    const time = /^_time:(.*)$/.exec(tok);
-    if (time) {
-      const fmt = time[1];
-      for (const d of fmt.matchAll(/%([A-Za-z])/g)) {
-        const u = DIRECTIVE_UNIT[d[1]];
-        if (u)
-          timeUnit = finer(timeUnit, u);
-      }
-      timeKey = /^([A-Za-z_][\w-]*)=/.exec(fmt)?.[1] ?? outerKey ?? timeKey;
-      continue;
-    }
-    const name = tok.split(":")[0].trim();
-    if (/^[A-Za-z_]\w*$/.test(name) && name !== "_time" && !fields.includes(name))
-      fields.push(name);
-  }
-  return { timeUnit, timeKey, fields };
-}
-var UNIT_WORD = {
-  none: "not by time",
-  year: "by year",
-  month: "by month",
-  day: "by day",
-  hour: "by hour",
-  minute: "by minute"
-};
-var MAX_LAKE_PARTITIONS = 3;
-var HIGH_CARDINALITY = /^(account_?id|accountid|host(name)?|ip|src_?ip|dest_?ip|user(name)?|id|uid|guid|file|path)$/i;
-function partitionAdvice(ds) {
-  const kind = `${ds.type ?? ""} ${ds.provider ?? ""}`;
-  if (ds.lakehouse)
-    return { coarse: false, summary: "Lakehouse dataset: indexed by time.", securityLake: false, partitions: [] };
-  if (/cribl_lake/i.test(kind) && !ds.path) {
-    return { coarse: false, summary: "Cribl Lake dataset: partitioned by hour.", securityLake: false, criblLake: true, partitions: [] };
-  }
-  const layout = parsePartitionPath(ds.path);
-  const securityLake = /^aws-security-data-lake-/i.test(ds.bucket ?? "") || /eventDay=/i.test(ds.path ?? "") || /security.?lake/i.test(kind);
-  if (!layout) {
-    if (!securityLake)
-      return { coarse: false, summary: "Partitioning not known.", securityLake, partitions: [] };
-    return {
-      coarse: true,
-      summary: "Amazon Security Lake: partitioned by day (eventDay).",
-      securityLake,
-      eventTime: { field: "time", unit: "ms" },
-      partitions: ["region"]
-    };
-  }
-  const coarse = UNIT_RANK[layout.timeUnit] < UNIT_RANK.hour;
-  const unit = `${UNIT_WORD[layout.timeUnit]}${layout.timeKey ? ` (${layout.timeKey})` : ""}`;
-  const summary = `Partitioned ${unit}${layout.fields.length ? `, then ${layout.fields.join(", ")}` : ""}.`;
-  return {
-    layout,
-    coarse,
-    summary,
-    securityLake,
-    eventTime: coarse ? securityLake ? { field: "time", unit: "ms" } : void 0 : void 0,
-    partitions: layout.fields.filter((f) => !HIGH_CARDINALITY.test(f)).slice(0, MAX_LAKE_PARTITIONS)
-  };
-}
-
 // shared/streamRouting.ts
 var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
 function touchesOutputs(s) {
   return !!s.routerId || !!s.lakeOutputs?.length;
 }
 var PASSTHRU = "passthru";
+function lakeDestinationsOf(r) {
+  const ids = [...(r.lakeOutputs ?? []).map((l) => lakeOutputId(l.datasetId)), ...r.lakeDestinations ?? []];
+  return [...new Set(ids)].filter((id) => r.outputs.includes(id));
+}
 var DEPLOY_WAIT_MS = 3 * 6e4;
 function checkCriblHttp(input) {
   if (!input)
@@ -1694,6 +1665,173 @@ function describeStreamChanges(p) {
     `Then the run is on hold until ${files} in ${p.group} ${files.includes(",") ? "are" : "is"} committed and deployed: Review, commit and deploy on the run page (you see the diff first), or in Stream. The run starts sending by itself once ${p.group} runs that version.`,
     p.afterRun === "reused" ? "The Route stays after the run for later runs to the same Destinations." : p.afterRun === "removed" ? `When the run ends, the app removes what it added (the Route${p.router ? ", the Output Router" : ""}${p.lakeDestinations.length ? " and any Lake Destination it created that nothing else uses" : ""}); commit and deploy ${p.group} again to finish.` : p.afterRun === "disabled" ? `When the run ends, the app disables the Route; commit and deploy ${p.group} again to finish.` : "When the run ends, everything stays in Stream."
   ];
+}
+
+// shared/arrival.ts
+var LAKE_ARRIVAL_MIN_SECONDS = 300;
+var LAKE_ARRIVAL_MAX_SECONDS = 3600;
+var ARRIVAL_SETTLE_MS = 10 * 6e4;
+function stagedLakeOutputs(config) {
+  return [...new Set(routedTargets(config).flatMap((t2) => t2.send.routing ? lakeDestinationsOf(t2.send.routing) : []))];
+}
+function arrivalApplies(config) {
+  return config.lakeArrivalCheck !== false && stagedLakeOutputs(config).length > 0;
+}
+function arrivalWaitSeconds(config) {
+  const asked = config.lakeArrivalWaitSeconds;
+  const s = Number.isFinite(asked) ? Math.round(asked) : LAKE_ARRIVAL_MIN_SECONDS;
+  return Math.min(LAKE_ARRIVAL_MAX_SECONDS, Math.max(LAKE_ARRIVAL_MIN_SECONDS, s));
+}
+function waitText(seconds) {
+  if (seconds >= 3600 && seconds % 3600 === 0)
+    return seconds === 3600 ? "1 hour" : `${seconds / 3600} hours`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  if (!m)
+    return `${s} seconds`;
+  return s ? `${m} min ${s} s` : `${m} ${m === 1 ? "minute" : "minutes"}`;
+}
+function arrivalDelayText(config) {
+  const w = arrivalWaitSeconds(config);
+  const ids = stagedLakeOutputs(config);
+  const which = ids.length === 1 ? `the Lake Destination ${ids[0]}` : `the Lake Destinations ${ids.join(", ")}`;
+  return `Checking that the events arrived in Lake adds at least ${waitText(w)} after the last send, often a few minutes more: Stream stages events for ${which} and writes each file to Lake only when it closes (Max file open time, ${LAKE_ARRIVAL_MIN_SECONDS} seconds by default; the app waits longer if a Destination keeps files open longer). Then it counts the run's events in each dataset once a minute until they are all there, for up to ${ARRIVAL_SETTLE_MS / 6e4} minutes. The run itself finishes as usual, but its Validation verdict stays Not fully verified, and the app holds its Stream cleanup, until then.`;
+}
+function targetResult(t2) {
+  if (t2.found === void 0 || t2.expected === void 0)
+    return "unknown";
+  if (t2.found < t2.expected)
+    return "missing";
+  if (t2.found > t2.expected && !t2.shared)
+    return "extra";
+  return "pass";
+}
+function line(t2) {
+  const where = t2.dataset ? `${t2.dataset} (${t2.outputId})` : t2.outputId;
+  const found = t2.found === void 0 ? "?" : t2.found.toLocaleString("en-US");
+  const sent = t2.expected === void 0 ? "?" : t2.expected.toLocaleString("en-US");
+  switch (targetResult(t2)) {
+    case "pass":
+      return `${where}: ${found} of ${sent} sent${t2.shared ? " (a reusable Route: the count can include other runs\u2019 events)" : ""}.`;
+    case "missing":
+      return `${where}: ${found} of ${sent} sent, ${(t2.expected - t2.found).toLocaleString("en-US")} not there yet.`;
+    case "extra":
+      return `${where}: ${found}, more than the ${sent} sent (a retried chunk can send some events twice).`;
+    default:
+      return `${where}: ${t2.error ?? (t2.expected === void 0 ? "Cribl reported no send count to compare with." : "not counted.")}`;
+  }
+}
+function describeArrival(ac) {
+  return `Counted in Lake ${waitText(ac.waitSeconds)} or more after the last send. ${ac.targets.map(line).join(" ")}`;
+}
+function arrivalState(ac) {
+  if (!ac || ac.state === "pending" || ac.state === "running")
+    return "unknown";
+  const r = ac.targets.map(targetResult);
+  if (r.includes("missing"))
+    return "fail";
+  if (ac.state === "failed" || r.includes("unknown") || r.includes("extra"))
+    return "warn";
+  return "pass";
+}
+
+// shared/partitions.ts
+var UNIT_RANK = { none: 0, year: 1, month: 2, day: 3, hour: 4, minute: 5 };
+var DIRECTIVE_UNIT = {
+  Y: "year",
+  y: "year",
+  G: "year",
+  m: "month",
+  b: "month",
+  B: "month",
+  h: "month",
+  d: "day",
+  e: "day",
+  j: "day",
+  F: "day",
+  D: "day",
+  x: "day",
+  H: "hour",
+  I: "hour",
+  k: "hour",
+  l: "hour",
+  M: "minute",
+  R: "minute",
+  T: "minute",
+  S: "minute",
+  s: "minute",
+  Q: "minute",
+  c: "minute"
+};
+function finer(a, b) {
+  return UNIT_RANK[b] > UNIT_RANK[a] ? b : a;
+}
+function parsePartitionPath(path) {
+  if (!path || !path.trim())
+    return void 0;
+  let timeUnit = "none";
+  let timeKey;
+  const fields = [];
+  for (const m of path.matchAll(/(?:([A-Za-z_][\w-]*)=)?\$\{([^}]*)\}/g)) {
+    const [, outerKey, tok] = m;
+    const time = /^_time:(.*)$/.exec(tok);
+    if (time) {
+      const fmt = time[1];
+      for (const d of fmt.matchAll(/%([A-Za-z])/g)) {
+        const u = DIRECTIVE_UNIT[d[1]];
+        if (u)
+          timeUnit = finer(timeUnit, u);
+      }
+      timeKey = /^([A-Za-z_][\w-]*)=/.exec(fmt)?.[1] ?? outerKey ?? timeKey;
+      continue;
+    }
+    const name = tok.split(":")[0].trim();
+    if (/^[A-Za-z_]\w*$/.test(name) && name !== "_time" && !fields.includes(name))
+      fields.push(name);
+  }
+  return { timeUnit, timeKey, fields };
+}
+var UNIT_WORD = {
+  none: "not by time",
+  year: "by year",
+  month: "by month",
+  day: "by day",
+  hour: "by hour",
+  minute: "by minute"
+};
+var MAX_LAKE_PARTITIONS = 3;
+var HIGH_CARDINALITY = /^(account_?id|accountid|host(name)?|ip|src_?ip|dest_?ip|user(name)?|id|uid|guid|file|path)$/i;
+function partitionAdvice(ds) {
+  const kind = `${ds.type ?? ""} ${ds.provider ?? ""}`;
+  if (ds.lakehouse)
+    return { coarse: false, summary: "Lakehouse dataset: indexed by time.", securityLake: false, partitions: [] };
+  if (/cribl_lake/i.test(kind) && !ds.path) {
+    return { coarse: false, summary: "Cribl Lake dataset: partitioned by hour.", securityLake: false, criblLake: true, partitions: [] };
+  }
+  const layout = parsePartitionPath(ds.path);
+  const securityLake = /^aws-security-data-lake-/i.test(ds.bucket ?? "") || /eventDay=/i.test(ds.path ?? "") || /security.?lake/i.test(kind);
+  if (!layout) {
+    if (!securityLake)
+      return { coarse: false, summary: "Partitioning not known.", securityLake, partitions: [] };
+    return {
+      coarse: true,
+      summary: "Amazon Security Lake: partitioned by day (eventDay).",
+      securityLake,
+      eventTime: { field: "time", unit: "ms" },
+      partitions: ["region"]
+    };
+  }
+  const coarse = UNIT_RANK[layout.timeUnit] < UNIT_RANK.hour;
+  const unit = `${UNIT_WORD[layout.timeUnit]}${layout.timeKey ? ` (${layout.timeKey})` : ""}`;
+  const summary = `Partitioned ${unit}${layout.fields.length ? `, then ${layout.fields.join(", ")}` : ""}.`;
+  return {
+    layout,
+    coarse,
+    summary,
+    securityLake,
+    eventTime: coarse ? securityLake ? { field: "time", unit: "ms" } : void 0 : void 0,
+    partitions: layout.fields.filter((f) => !HIGH_CARDINALITY.test(f)).slice(0, MAX_LAKE_PARTITIONS)
+  };
 }
 
 // shared/deliver.ts
@@ -1948,72 +2086,6 @@ function describeTargetForm(f) {
 function redactUrl(u) {
   const m = u.match(/^(https?:\/\/[^/]+)(\/.*)?$/);
   return m ? `${m[1]}${m[2] ? "/\u2026" : ""}` : u;
-}
-
-// shared/chunking.ts
-function chunkLabel(amount, unit) {
-  const singular = unit.slice(0, -1);
-  return `${amount} ${amount === 1 ? singular : unit}`;
-}
-function countChunks(earliest, latest, size) {
-  if (!(size > 0) || !(latest > earliest))
-    return 0;
-  return Math.ceil((latest - earliest) / size);
-}
-function planChunks(earliest, latest, size) {
-  const n2 = countChunks(earliest, latest, size);
-  const chunks = [];
-  for (let i = 0; i < n2; i++) {
-    const start = earliest + i * size;
-    chunks.push({
-      id: `c${i + 1}`,
-      earliest: start,
-      latest: Math.min(start + size, latest),
-      status: "pending",
-      attempts: 0
-    });
-  }
-  return chunks;
-}
-function leafChunks(chunks) {
-  return chunks.filter((c) => c.status !== "split").sort((a, b) => a.earliest - b.earliest);
-}
-function isUnstarted(c) {
-  return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId;
-}
-function replanUnstarted(chunks, size, prefix) {
-  if (!(size > 0))
-    return { chunks, removed: 0, added: 0 };
-  const leaves = leafChunks(chunks);
-  const stretches = [];
-  let cur;
-  for (const c of leaves) {
-    if (isUnstarted(c) && cur && cur.latest === c.earliest) {
-      cur.latest = c.latest;
-      cur.ids.add(c.id);
-    } else if (isUnstarted(c)) {
-      cur = { earliest: c.earliest, latest: c.latest, ids: /* @__PURE__ */ new Set([c.id]) };
-      stretches.push(cur);
-    } else
-      cur = void 0;
-  }
-  const drop = new Set(stretches.flatMap((s) => [...s.ids]));
-  const taken = new Set(chunks.map((c) => c.id));
-  let n2 = 0;
-  const nextId = () => {
-    let id;
-    do
-      id = `${prefix}${++n2}`;
-    while (taken.has(id));
-    taken.add(id);
-    return id;
-  };
-  const added = [];
-  for (const s of stretches)
-    for (const c of planChunks(s.earliest, s.latest, size))
-      added.push({ ...c, id: nextId() });
-  const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
-  return { chunks: out, removed: drop.size, added: added.length };
 }
 
 // shared/engine/core.ts
@@ -2275,6 +2347,19 @@ function validateRun(run) {
       label: "No data arrived after the chunks ran",
       state: !lc || lc.state === "pending" || lc.state === "running" ? "unknown" : lc.state === "failed" ? "warn" : lc.grew?.length ? "fail" : "pass",
       detail: !lc ? `Counted again ${run.config.lateRecountMinutes} minutes after the run finishes.` : lc.state === "pending" ? `Counts each chunk again at ${new Date(lc.dueAt).toISOString().replace("T", " ").slice(0, 16)} UTC.` : lc.state === "running" ? "Counting each chunk again\u2026" : lc.state === "failed" ? "The recount searches failed, so late data could not be checked." : describeLate(lc)
+    });
+  }
+  const ac = run.arrivalCheck;
+  if (arrivalApplies(run.config) || ac || run.config.lakeArrivalCheck === false && stagedLakeOutputs(run.config).length) {
+    const off = run.config.lakeArrivalCheck === false && !ac;
+    const finished = run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send";
+    checks.push({
+      id: "lake-arrival",
+      label: "Events arrived in Lake",
+      optional: off,
+      state: off ? "unknown" : arrivalState(ac),
+      waiting: !off && (!ac ? !finished : ac.state === "pending" || ac.state === "running"),
+      detail: off ? `Not checked. Stream stages events for ${stagedLakeOutputs(run.config).join(", ")} and writes them to Lake about ${waitText(LAKE_ARRIVAL_MIN_SECONDS)} after the last send; search the dataset after that.` : !ac ? finished ? "Nothing was sent to the Lake Destination, so there is nothing to count." : `Counted in Lake at least ${waitText(arrivalWaitSeconds(run.config))} after the last send, once Stream has closed its staged files.` : ac.state === "pending" ? `Waiting for Stream to close its staged files: counts the run's events in Lake at ${new Date(ac.dueAt).toISOString().replace("T", " ").slice(0, 19)} UTC (${waitText(ac.waitSeconds)} after the last send).` : ac.state === "running" ? `Counting the run's events in Lake once a minute until they are all there (up to ${ARRIVAL_SETTLE_MS / 6e4} minutes)\u2026` : describeArrival(ac)
     });
   }
   return checks;
@@ -2895,6 +2980,8 @@ function needsEngine(run) {
     return true;
   if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED2.has(run.status))
     return true;
+  if ((run.arrivalCheck?.state === "pending" || run.arrivalCheck?.state === "running") && FINISHED2.has(run.status))
+    return true;
   if (run.lateCheck?.state === "running" && FINISHED2.has(run.status))
     return true;
   if (run.lateCheck?.state === "pending" && FINISHED2.has(run.status) && run.engine === "browser")
@@ -3309,6 +3396,7 @@ async function refreshCounts(run, deps2) {
 // shared/engine/commands.ts
 function clearLateCheck(run) {
   delete run.lateCheck;
+  delete run.arrivalCheck;
   for (const c of run.chunks)
     delete c.late;
 }
@@ -4297,6 +4385,9 @@ function configFromSpec(spec, settings, opts) {
   if (spec.lateRecountMinutes !== void 0 && !(spec.lateRecountMinutes >= 0 && spec.lateRecountMinutes <= LATE_RECOUNT_MAX_MINUTES)) {
     errors.push(`lateRecountMinutes must be between 0 and ${LATE_RECOUNT_MAX_MINUTES} (7 days).`);
   }
+  if (spec.lakeArrivalWaitSeconds !== void 0 && !(spec.lakeArrivalWaitSeconds >= LAKE_ARRIVAL_MIN_SECONDS && spec.lakeArrivalWaitSeconds <= LAKE_ARRIVAL_MAX_SECONDS)) {
+    errors.push(`lakeArrivalWaitSeconds must be between ${LAKE_ARRIVAL_MIN_SECONDS} and ${LAKE_ARRIVAL_MAX_SECONDS}: Stream writes a staged file to Lake only when it closes, ${LAKE_ARRIVAL_MIN_SECONDS} seconds after it opened by default.`);
+  }
   const delivery = spec.delivery ?? "search";
   if (!SPEC_DELIVERIES.includes(delivery))
     errors.push(`Delivery must be one of ${SPEC_DELIVERIES.join(", ")}.`);
@@ -4372,6 +4463,12 @@ function configFromSpec(spec, settings, opts) {
     verifyCounts: spec.verifyCounts || void 0,
     lateRecountMinutes: spec.lateRecountMinutes || void 0
   };
+  if (stagedLakeOutputs(config).length) {
+    if (spec.checkLakeArrival === false)
+      config.lakeArrivalCheck = false;
+    else if (spec.lakeArrivalWaitSeconds !== void 0 && spec.lakeArrivalWaitSeconds !== LAKE_ARRIVAL_MIN_SECONDS)
+      config.lakeArrivalWaitSeconds = Math.round(spec.lakeArrivalWaitSeconds);
+  }
   return { config, errors: [] };
 }
 
@@ -4429,7 +4526,8 @@ function configSummary(c) {
     alertEvents: alertEvents(c.alert),
     alertTargets: c.alert?.notify?.map((t2) => t2.id),
     verifyCounts: !!c.verifyCounts,
-    lateRecountMinutes: c.lateRecountMinutes ?? 0
+    lateRecountMinutes: c.lateRecountMinutes ?? 0,
+    ...stagedLakeOutputs(c).length ? { checkLakeArrival: arrivalApplies(c), lakeArrivalWaitSeconds: arrivalWaitSeconds(c), lakeArrivalNote: arrivalApplies(c) ? arrivalDelayText(c) : "Lake arrival check off: nothing confirms the events reached Lake." } : {}
   };
 }
 var SPEC_SCHEMA = {
@@ -4510,6 +4608,8 @@ var SPEC_SCHEMA = {
     stageMessages: { type: "boolean", description: "Post a short Cribl System Message (the bell) at each stage: started, on hold in Stream, ready to deliver, delivering, finished or failed. Default true." },
     alertEvents: { type: "array", items: { type: "string", enum: ["failure", "success", "cache_ready"] }, description: "What to alert on, any combination: failure (fails or finishes with errors), success (finishes with no errors; lake: delivered to the destinations), cache_ready (lake only: the cache is complete and checked, before delivery). Empty = no alert." },
     verifyCounts: { type: "boolean", description: "After the run, count what the query matches in each chunk and compare with what was delivered (exact per chunk for Lake and tagged exports). One extra count search per chunk. Lake runs check before Send." },
+    checkLakeArrival: { type: "boolean", description: "Only for runs routed to a Cribl Lake Destination through Stream. Default true: after the last send, wait for Stream to close its staged files (lakeArrivalWaitSeconds), then count the run's events in each Lake dataset and compare with what was sent. Adds at least 5 minutes before the run is fully verified; tell the user." },
+    lakeArrivalWaitSeconds: { type: "integer", minimum: 300, maximum: 3600, description: "Seconds to wait after the last send before counting in Lake. At least 300 (Stream's default Max file open time for a Lake Destination, the default); the app waits longer by itself if the Destination keeps files open longer." },
     lateRecountMinutes: { type: "integer", minimum: 0, maximum: 10080, description: "Minutes after the run finishes to count each chunk again and report chunks that gained events (late data). Reports only; nothing is resent. 0 = off." },
     alertTargets: {
       type: "array",
@@ -5030,6 +5130,7 @@ var AGENT_TOOLS = [
           const refresh = refreshableChunks(run).length;
           return { result: v.verdict, title: v.title, chunksVerified: `${v.verified} of ${v.total}`, chunksNeedingReview: review.length ? review : void 0, chunksWithoutCounts: refresh || void 0 };
         })(),
+        lakeArrival: run.arrivalCheck ? { state: run.arrivalCheck.state, countsAt: new Date(run.arrivalCheck.dueAt).toISOString(), waitSeconds: run.arrivalCheck.waitSeconds, datasets: run.arrivalCheck.targets.map((t2) => ({ dataset: t2.dataset, destination: t2.outputId, sent: t2.expected, found: t2.found, error: t2.error })) } : void 0,
         countCheck: run.countCheck ? { state: run.countCheck.state, mismatchedChunks: run.countCheck.mismatched, missing: run.countCheck.missing, extra: run.countCheck.extra } : void 0,
         startsAt: run.startAt && run.startAt > now ? new Date(run.startAt).toISOString() : void 0,
         throttled: run.throttle ? `Launching at most ${run.throttle.limit} at a time after Cribl throttled searches.` : void 0,

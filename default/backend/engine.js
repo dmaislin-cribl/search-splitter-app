@@ -81,12 +81,12 @@ function replyText(body) {
   let deltas = "";
   let parsed = false;
   for (const raw of t.split("\n")) {
-    const line = raw.replace(/^data:\s*/, "").trim();
-    if (!line || line === "[DONE]")
+    const line2 = raw.replace(/^data:\s*/, "").trim();
+    if (!line2 || line2 === "[DONE]")
       continue;
     let o;
     try {
-      o = JSON.parse(line);
+      o = JSON.parse(line2);
     } catch {
       continue;
     }
@@ -181,8 +181,8 @@ function retryAfterMs(v, now = Date.now()) {
 function parseResults(text) {
   const rows = [];
   let total;
-  for (const line of text.split("\n")) {
-    const t = line.trim();
+  for (const line2 of text.split("\n")) {
+    const t = line2.trim();
     if (!t)
       continue;
     const obj = JSON.parse(t);
@@ -1587,20 +1587,20 @@ function alertText(run, override = {}) {
   const failed = leaves.filter((c) => c.status === "failed").length;
   const status = override.status ?? run.status;
   const name = plain(run.config.name) || "Run";
-  const line = plain(override.message ?? alertMessage({ status: run.status, config: { ...run.config, name } }, done, leaves.length, failed));
+  const line2 = plain(override.message ?? alertMessage({ status: run.status, config: { ...run.config, name } }, done, leaves.length, failed));
   const word = STATUS_WORD[status] ?? status.replaceAll("_", " ");
   if (status === "test") {
-    return { message: `${ALERT_SUBJECT}: ${line}`, subject: `${ALERT_SUBJECT}: test alert`, body: `${line}
+    return { message: `${ALERT_SUBJECT}: ${line2}`, subject: `${ALERT_SUBJECT}: test alert`, body: `${line2}
 No run was involved.` };
   }
   const body = [
-    line,
+    line2,
     `Chunks: ${done} of ${leaves.length} done${failed ? `, ${failed} failed` : ""}.`,
     `Delivery: ${deliveryWord(run.config)}.`,
     `Run id: ${run.id}.`,
     "Open Search Splitter, Runs, for details."
   ].join("\n");
-  return { message: `${ALERT_SUBJECT}: ${line}`, subject: `${ALERT_SUBJECT}: "${name}" ${word}`, body };
+  return { message: `${ALERT_SUBJECT}: ${line2}`, subject: `${ALERT_SUBJECT}: "${name}" ${word}`, body };
 }
 function alertTargets(targets) {
   const isBell = (t) => t.id === SYSTEM_MESSAGES_TARGET || t.type === "bulletin_message";
@@ -2539,6 +2539,295 @@ function adaptChunks(run, now) {
   return split;
 }
 
+// shared/streamRouting.ts
+var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
+function buildLakeOutput(datasetId) {
+  return {
+    id: lakeOutputId(datasetId),
+    type: "cribl_lake",
+    destPath: datasetId,
+    storageLocationId: "cribl_lake",
+    dynamicDataset: false,
+    compress: "gzip",
+    format: "json",
+    onBackpressure: "block",
+    systemFields: ["cribl_pipe"],
+    streamtags: [],
+    description: `Added by the Search Splitter app: writes to Cribl Lake dataset ${datasetId}. Kept between runs; remove it in Stream when no Route uses it.`
+  };
+}
+function touchesOutputs(s) {
+  return !!s.routerId || !!s.lakeOutputs?.length;
+}
+var PASSTHRU = "passthru";
+function lakeDestinationsOf(r) {
+  const ids = [...(r.lakeOutputs ?? []).map((l) => lakeOutputId(l.datasetId)), ...r.lakeDestinations ?? []];
+  return [...new Set(ids)].filter((id) => r.outputs.includes(id));
+}
+var DEPLOY_WAIT_MS = 3 * 6e4;
+function checkCriblHttp(input) {
+  if (!input)
+    return { state: "missing", text: `This Worker Group has no Cribl HTTP Source named ${CRIBL_HTTP_ID}, so send has nowhere to deliver. Add one in Stream (Data > Sources > Cribl HTTP, port 10200).` };
+  const port = typeof input.port === "number" ? input.port : void 0;
+  const at = port ? ` (port ${port})` : "";
+  if (input.disabled === true)
+    return { state: "disabled", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} is turned off, so events sent to this group are refused.` };
+  if (input.sendToRoutes === false)
+    return { state: "notRoutes", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} uses QuickConnect, so its events skip Routes and the app's Route would never see them. Switch it to Send to Routes, or choose "I'll set up Stream myself".` };
+  return { state: "ok", port, text: `Cribl HTTP Source ${CRIBL_HTTP_ID} is on${at} and sends to Routes.` };
+}
+function routeFilter(marker) {
+  return `__inputId=='${CRIBL_HTTP_INPUT}' && ${MARKER_FIELD}=='${marker}'`;
+}
+var safe = (s) => s.replace(/[^A-Za-z0-9_]/g, "_");
+function routedTargets(config) {
+  const out = [];
+  if (config.delivery === "direct" && config.send?.routing)
+    out.push({ key: "send", send: config.send });
+  if (config.delivery === "lake") {
+    for (const d of config.lake?.destinations ?? [])
+      if (d.kind === "stream" && d.send?.routing)
+        out.push({ key: d.id, send: d.send });
+  }
+  return out;
+}
+function plannedSetups(runId, config) {
+  return routedTargets(config).filter((t) => t.send.routing?.mode === "route" && t.send.group !== CUSTOM_URL_GROUP).map(({ key, send }) => setupFor(runId, key, send));
+}
+function setupFor(runId, key, send) {
+  const r = send.routing;
+  const group = send.group || "default";
+  const shared = !!r.reuse;
+  const marker = targetMarker(send, runId, key);
+  const id = shared ? `${ROUTE_PREFIX}${marker}` : `${ROUTE_PREFIX}${safe(runId)}_${safe(key)}`;
+  const outputs = shared ? [...r.outputs].sort() : [...r.outputs];
+  return {
+    key,
+    group,
+    marker,
+    routeId: id,
+    routerId: outputs.length > 1 ? id : void 0,
+    outputs,
+    ...shared ? { shared: true } : {},
+    ...r.pipeline && r.pipeline !== PASSTHRU ? { pipeline: r.pipeline } : {},
+    ...r.lakeOutputs?.length ? { lakeOutputs: r.lakeOutputs.map((l) => ({ ...l })) } : {},
+    state: "pending",
+    cleanup: "pending"
+  };
+}
+var pipelineOf = (s) => s.pipeline || PASSTHRU;
+function buildRoute(s, runName) {
+  if (s.shared) {
+    return {
+      id: s.routeId,
+      name: `Search Splitter: reusable route to ${s.outputs.join(", ")}`.slice(0, 120),
+      filter: routeFilter(s.marker),
+      pipeline: pipelineOf(s),
+      output: s.routerId ?? s.outputs[0],
+      final: true,
+      disabled: false,
+      description: `Added by the Search Splitter app as a reusable Route: every run that routes to ${s.outputs.join(", ")} in this group sends its events (${MARKER_FIELD}=${s.marker}) here${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`}. Kept between runs; remove it in Stream when no longer needed.`
+    };
+  }
+  return {
+    id: s.routeId,
+    name: `Search Splitter: ${runName}`.slice(0, 120),
+    filter: routeFilter(s.marker),
+    pipeline: pipelineOf(s),
+    output: s.routerId ?? s.outputs[0],
+    final: true,
+    disabled: false,
+    description: `Added by the Search Splitter app for one run. Sends its events (${MARKER_FIELD}=${s.marker})${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`} to ${s.outputs.join(", ")}. Removed or disabled when the run ends.`
+  };
+}
+function buildRouter(s) {
+  return {
+    id: s.routerId,
+    type: "router",
+    description: `Added by the Search Splitter app for one run: copies its events to ${s.outputs.join(", ")}.`,
+    rules: s.outputs.map((o, i) => ({ filter: "true", output: o, final: i === s.outputs.length - 1, description: `Search Splitter \u2192 ${o}` }))
+  };
+}
+function withRoute(table, route) {
+  assertAppId(route.id, "route");
+  return { ...table, routes: [route, ...table.routes.filter((r) => r.id !== route.id)] };
+}
+function withoutRoute(table, routeId, mode) {
+  assertAppId(routeId, "route");
+  return {
+    ...table,
+    routes: mode === "remove" ? table.routes.filter((r) => r.id !== routeId) : table.routes.map((r) => r.id === routeId ? { ...r, disabled: true } : r)
+  };
+}
+function routeInPlace(table, route) {
+  const r = table.routes.find((x) => x.id === route.id);
+  return !!r && r.disabled !== true && r.filter === route.filter && r.pipeline === route.pipeline && r.output === route.output && (r.final ?? true) === route.final;
+}
+function routerInPlace(outputs, router) {
+  const o = outputs.find((x) => x.id === router.id);
+  if (!o || o.type !== "router" || !Array.isArray(o.rules))
+    return false;
+  const want = router.rules;
+  const have = o.rules;
+  return have.length === want.length && want.every((w, i) => have[i].output === w.output && (have[i].final ?? true) === w.final && have[i].filter === w.filter);
+}
+function hasRoute(table, routeId, enabled = true) {
+  return table.routes.some((r) => r.id === routeId && (!enabled || r.disabled !== true));
+}
+function configFiles(group, opts) {
+  const dir = `groups/${group}/local/cribl`;
+  return [`${dir}/pipelines/route.yml`, ...opts.router ? [`${dir}/outputs.yml`] : [], ...opts.input ? [`${dir}/inputs.yml`] : []];
+}
+function statusPaths(st) {
+  const renamed = (st.renamed ?? []).flatMap((r) => typeof r === "string" ? [r] : [r.from, r.to].filter((x) => !!x));
+  return [...st.modified ?? [], ...st.created ?? [], ...st.deleted ?? [], ...st.not_added ?? [], ...st.staged ?? [], ...st.conflicted ?? [], ...renamed];
+}
+function pendingConflicts(st, files) {
+  if (!st)
+    return [];
+  const pending = new Set(statusPaths(st));
+  return files.filter((f) => pending.has(f));
+}
+function uncommittedPaths(st) {
+  return new Set(st ? statusPaths(st) : []);
+}
+function undeployedChanges(group, changedSinceDeployed, st) {
+  if (!changedSinceDeployed)
+    return [];
+  const pending = uncommittedPaths(st);
+  const dir = `groups/${group}/`;
+  return [...new Set(changedSinceDeployed)].filter((f) => f.startsWith(dir) && !pending.has(f)).sort();
+}
+function shortFiles(files, group) {
+  return files.map((f) => group ? f.replace(`groups/${group}/local/cribl/`, "") : f.replace(/^groups\/[^/]+\/local\/cribl\//, "")).join(", ");
+}
+function cleanupLabel(mode) {
+  return mode === "remove" ? "removed" : mode === "disable" ? "disabled" : "kept";
+}
+
+// shared/arrival.ts
+var LAKE_ARRIVAL_MIN_SECONDS = 300;
+var LAKE_ARRIVAL_MAX_SECONDS = 3600;
+var ARRIVAL_RECOUNT_MS = 6e4;
+var ARRIVAL_SETTLE_MS = 10 * 6e4;
+var ARRIVAL_TRIES = 3;
+function stagedLakeOutputs(config) {
+  return [...new Set(routedTargets(config).flatMap((t) => t.send.routing ? lakeDestinationsOf(t.send.routing) : []))];
+}
+function arrivalApplies(config) {
+  return config.lakeArrivalCheck !== false && stagedLakeOutputs(config).length > 0;
+}
+function arrivalWaitSeconds(config) {
+  const asked = config.lakeArrivalWaitSeconds;
+  const s = Number.isFinite(asked) ? Math.round(asked) : LAKE_ARRIVAL_MIN_SECONDS;
+  return Math.min(LAKE_ARRIVAL_MAX_SECONDS, Math.max(LAKE_ARRIVAL_MIN_SECONDS, s));
+}
+function waitText(seconds) {
+  if (seconds >= 3600 && seconds % 3600 === 0)
+    return seconds === 3600 ? "1 hour" : `${seconds / 3600} hours`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  if (!m)
+    return `${s} seconds`;
+  return s ? `${m} min ${s} s` : `${m} ${m === 1 ? "minute" : "minutes"}`;
+}
+function lastSentAt(run) {
+  if (run.config.delivery === "direct") {
+    const at = leafChunks(run.chunks).map((c) => c.completedAt ?? 0);
+    return at.length ? Math.max(...at) || void 0 : void 0;
+  }
+  const batches = (run.cache?.deliveries ?? []).map((b) => b.completedAt ?? 0);
+  const last = batches.length ? Math.max(...batches) : 0;
+  if (last)
+    return last;
+  return run.cache?.send === "completed" ? run.finishedAt : void 0;
+}
+function sentTo(run, key) {
+  if (run.config.delivery === "direct") {
+    const done = leafChunks(run.chunks).filter((c) => c.status === "completed" || c.sentCount !== void 0);
+    if (!done.length || done.some((c) => c.sentCount === void 0))
+      return void 0;
+    return done.reduce((n3, c) => n3 + (c.sentCount ?? 0), 0);
+  }
+  const mine = (run.cache?.deliveries ?? []).filter((b) => b.dest === key && (b.status === "completed" || b.events !== void 0));
+  if (mine.length)
+    return mine.some((b) => b.events === void 0) ? void 0 : mine.reduce((n3, b) => n3 + (b.events ?? 0), 0);
+  return run.cache?.sendEvents;
+}
+function arrivalTargets(run) {
+  const out = [];
+  for (const t of routedTargets(run.config)) {
+    const r = t.send.routing;
+    if (!r)
+      continue;
+    const created = new Map((r.lakeOutputs ?? []).map((l) => [lakeOutputId(l.datasetId), l.datasetId]));
+    for (const outputId of lakeDestinationsOf(r)) {
+      out.push({
+        key: t.key,
+        group: t.send.group || "default",
+        outputId,
+        ...created.has(outputId) ? { dataset: created.get(outputId) } : {},
+        marker: targetMarker(t.send, run.id, t.key),
+        ...r.mode === "route" && r.reuse ? { shared: true } : {},
+        ...sentTo(run, t.key) !== void 0 ? { expected: sentTo(run, t.key) } : {}
+      });
+    }
+  }
+  return out;
+}
+function arrivalCountQuery(dataset, marker) {
+  return `dataset=${kqlString(dataset)} | where ${MARKER_FIELD} == ${kqlString(marker)} | summarize n=count()`;
+}
+function arrivalRange(config, now) {
+  return config.eventTime?.field ? [0, Math.ceil(now / 1e3)] : [config.earliest, config.latest];
+}
+function targetDone(t) {
+  if (t.stable)
+    return true;
+  if (!t.dataset)
+    return !!t.error;
+  if (t.found !== void 0 && t.expected !== void 0 && t.found >= t.expected)
+    return true;
+  return !!t.error && !t.jobId && (t.tries ?? 0) >= ARRIVAL_TRIES;
+}
+function targetResult(t) {
+  if (t.found === void 0 || t.expected === void 0)
+    return "unknown";
+  if (t.found < t.expected)
+    return "missing";
+  if (t.found > t.expected && !t.shared)
+    return "extra";
+  return "pass";
+}
+function line(t) {
+  const where = t.dataset ? `${t.dataset} (${t.outputId})` : t.outputId;
+  const found = t.found === void 0 ? "?" : t.found.toLocaleString("en-US");
+  const sent = t.expected === void 0 ? "?" : t.expected.toLocaleString("en-US");
+  switch (targetResult(t)) {
+    case "pass":
+      return `${where}: ${found} of ${sent} sent${t.shared ? " (a reusable Route: the count can include other runs\u2019 events)" : ""}.`;
+    case "missing":
+      return `${where}: ${found} of ${sent} sent, ${(t.expected - t.found).toLocaleString("en-US")} not there yet.`;
+    case "extra":
+      return `${where}: ${found}, more than the ${sent} sent (a retried chunk can send some events twice).`;
+    default:
+      return `${where}: ${t.error ?? (t.expected === void 0 ? "Cribl reported no send count to compare with." : "not counted.")}`;
+  }
+}
+function describeArrival(ac) {
+  return `Counted in Lake ${waitText(ac.waitSeconds)} or more after the last send. ${ac.targets.map(line).join(" ")}`;
+}
+function arrivalState(ac) {
+  if (!ac || ac.state === "pending" || ac.state === "running")
+    return "unknown";
+  const r = ac.targets.map(targetResult);
+  if (r.includes("missing"))
+    return "fail";
+  if (ac.state === "failed" || r.includes("unknown") || r.includes("extra"))
+    return "warn";
+  return "pass";
+}
+
 // shared/countCheck.ts
 function sourceCountQuery(query) {
   return `${trimTrailingPipe(query)} | summarize n=count()`;
@@ -2735,6 +3024,19 @@ function validateRun(run) {
       label: "No data arrived after the chunks ran",
       state: !lc || lc.state === "pending" || lc.state === "running" ? "unknown" : lc.state === "failed" ? "warn" : lc.grew?.length ? "fail" : "pass",
       detail: !lc ? `Counted again ${run.config.lateRecountMinutes} minutes after the run finishes.` : lc.state === "pending" ? `Counts each chunk again at ${new Date(lc.dueAt).toISOString().replace("T", " ").slice(0, 16)} UTC.` : lc.state === "running" ? "Counting each chunk again\u2026" : lc.state === "failed" ? "The recount searches failed, so late data could not be checked." : describeLate(lc)
+    });
+  }
+  const ac = run.arrivalCheck;
+  if (arrivalApplies(run.config) || ac || run.config.lakeArrivalCheck === false && stagedLakeOutputs(run.config).length) {
+    const off = run.config.lakeArrivalCheck === false && !ac;
+    const finished = run.status !== "running" && run.status !== "paused" && run.status !== "waiting_to_send";
+    checks.push({
+      id: "lake-arrival",
+      label: "Events arrived in Lake",
+      optional: off,
+      state: off ? "unknown" : arrivalState(ac),
+      waiting: !off && (!ac ? !finished : ac.state === "pending" || ac.state === "running"),
+      detail: off ? `Not checked. Stream stages events for ${stagedLakeOutputs(run.config).join(", ")} and writes them to Lake about ${waitText(LAKE_ARRIVAL_MIN_SECONDS)} after the last send; search the dataset after that.` : !ac ? finished ? "Nothing was sent to the Lake Destination, so there is nothing to count." : `Counted in Lake at least ${waitText(arrivalWaitSeconds(run.config))} after the last send, once Stream has closed its staged files.` : ac.state === "pending" ? `Waiting for Stream to close its staged files: counts the run's events in Lake at ${new Date(ac.dueAt).toISOString().replace("T", " ").slice(0, 19)} UTC (${waitText(ac.waitSeconds)} after the last send).` : ac.state === "running" ? `Counting the run's events in Lake once a minute until they are all there (up to ${ARRIVAL_SETTLE_MS / 6e4} minutes)\u2026` : describeArrival(ac)
     });
   }
   return checks;
@@ -3015,168 +3317,6 @@ function jitterOffsetMs(seed, jitterMinutes) {
 }
 function waitingToStart(run, now) {
   return !!run.startAt && run.startAt > now && !run.chunks.some((c) => c.attempts > 0 || (c.tries ?? 0) > 0);
-}
-
-// shared/streamRouting.ts
-var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
-function buildLakeOutput(datasetId) {
-  return {
-    id: lakeOutputId(datasetId),
-    type: "cribl_lake",
-    destPath: datasetId,
-    storageLocationId: "cribl_lake",
-    dynamicDataset: false,
-    compress: "gzip",
-    format: "json",
-    onBackpressure: "block",
-    systemFields: ["cribl_pipe"],
-    streamtags: [],
-    description: `Added by the Search Splitter app: writes to Cribl Lake dataset ${datasetId}. Kept between runs; remove it in Stream when no Route uses it.`
-  };
-}
-function touchesOutputs(s) {
-  return !!s.routerId || !!s.lakeOutputs?.length;
-}
-var PASSTHRU = "passthru";
-var DEPLOY_WAIT_MS = 3 * 6e4;
-function checkCriblHttp(input) {
-  if (!input)
-    return { state: "missing", text: `This Worker Group has no Cribl HTTP Source named ${CRIBL_HTTP_ID}, so send has nowhere to deliver. Add one in Stream (Data > Sources > Cribl HTTP, port 10200).` };
-  const port = typeof input.port === "number" ? input.port : void 0;
-  const at = port ? ` (port ${port})` : "";
-  if (input.disabled === true)
-    return { state: "disabled", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} is turned off, so events sent to this group are refused.` };
-  if (input.sendToRoutes === false)
-    return { state: "notRoutes", port, text: `The Cribl HTTP Source ${CRIBL_HTTP_ID}${at} uses QuickConnect, so its events skip Routes and the app's Route would never see them. Switch it to Send to Routes, or choose "I'll set up Stream myself".` };
-  return { state: "ok", port, text: `Cribl HTTP Source ${CRIBL_HTTP_ID} is on${at} and sends to Routes.` };
-}
-function routeFilter(marker) {
-  return `__inputId=='${CRIBL_HTTP_INPUT}' && ${MARKER_FIELD}=='${marker}'`;
-}
-var safe = (s) => s.replace(/[^A-Za-z0-9_]/g, "_");
-function routedTargets(config) {
-  const out = [];
-  if (config.delivery === "direct" && config.send?.routing)
-    out.push({ key: "send", send: config.send });
-  if (config.delivery === "lake") {
-    for (const d of config.lake?.destinations ?? [])
-      if (d.kind === "stream" && d.send?.routing)
-        out.push({ key: d.id, send: d.send });
-  }
-  return out;
-}
-function plannedSetups(runId, config) {
-  return routedTargets(config).filter((t) => t.send.routing?.mode === "route" && t.send.group !== CUSTOM_URL_GROUP).map(({ key, send }) => setupFor(runId, key, send));
-}
-function setupFor(runId, key, send) {
-  const r = send.routing;
-  const group = send.group || "default";
-  const shared = !!r.reuse;
-  const marker = targetMarker(send, runId, key);
-  const id = shared ? `${ROUTE_PREFIX}${marker}` : `${ROUTE_PREFIX}${safe(runId)}_${safe(key)}`;
-  const outputs = shared ? [...r.outputs].sort() : [...r.outputs];
-  return {
-    key,
-    group,
-    marker,
-    routeId: id,
-    routerId: outputs.length > 1 ? id : void 0,
-    outputs,
-    ...shared ? { shared: true } : {},
-    ...r.pipeline && r.pipeline !== PASSTHRU ? { pipeline: r.pipeline } : {},
-    ...r.lakeOutputs?.length ? { lakeOutputs: r.lakeOutputs.map((l) => ({ ...l })) } : {},
-    state: "pending",
-    cleanup: "pending"
-  };
-}
-var pipelineOf = (s) => s.pipeline || PASSTHRU;
-function buildRoute(s, runName) {
-  if (s.shared) {
-    return {
-      id: s.routeId,
-      name: `Search Splitter: reusable route to ${s.outputs.join(", ")}`.slice(0, 120),
-      filter: routeFilter(s.marker),
-      pipeline: pipelineOf(s),
-      output: s.routerId ?? s.outputs[0],
-      final: true,
-      disabled: false,
-      description: `Added by the Search Splitter app as a reusable Route: every run that routes to ${s.outputs.join(", ")} in this group sends its events (${MARKER_FIELD}=${s.marker}) here${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`}. Kept between runs; remove it in Stream when no longer needed.`
-    };
-  }
-  return {
-    id: s.routeId,
-    name: `Search Splitter: ${runName}`.slice(0, 120),
-    filter: routeFilter(s.marker),
-    pipeline: pipelineOf(s),
-    output: s.routerId ?? s.outputs[0],
-    final: true,
-    disabled: false,
-    description: `Added by the Search Splitter app for one run. Sends its events (${MARKER_FIELD}=${s.marker})${pipelineOf(s) === PASSTHRU ? " unchanged" : ` through Pipeline ${pipelineOf(s)}`} to ${s.outputs.join(", ")}. Removed or disabled when the run ends.`
-  };
-}
-function buildRouter(s) {
-  return {
-    id: s.routerId,
-    type: "router",
-    description: `Added by the Search Splitter app for one run: copies its events to ${s.outputs.join(", ")}.`,
-    rules: s.outputs.map((o, i) => ({ filter: "true", output: o, final: i === s.outputs.length - 1, description: `Search Splitter \u2192 ${o}` }))
-  };
-}
-function withRoute(table, route) {
-  assertAppId(route.id, "route");
-  return { ...table, routes: [route, ...table.routes.filter((r) => r.id !== route.id)] };
-}
-function withoutRoute(table, routeId, mode) {
-  assertAppId(routeId, "route");
-  return {
-    ...table,
-    routes: mode === "remove" ? table.routes.filter((r) => r.id !== routeId) : table.routes.map((r) => r.id === routeId ? { ...r, disabled: true } : r)
-  };
-}
-function routeInPlace(table, route) {
-  const r = table.routes.find((x) => x.id === route.id);
-  return !!r && r.disabled !== true && r.filter === route.filter && r.pipeline === route.pipeline && r.output === route.output && (r.final ?? true) === route.final;
-}
-function routerInPlace(outputs, router) {
-  const o = outputs.find((x) => x.id === router.id);
-  if (!o || o.type !== "router" || !Array.isArray(o.rules))
-    return false;
-  const want = router.rules;
-  const have = o.rules;
-  return have.length === want.length && want.every((w, i) => have[i].output === w.output && (have[i].final ?? true) === w.final && have[i].filter === w.filter);
-}
-function hasRoute(table, routeId, enabled = true) {
-  return table.routes.some((r) => r.id === routeId && (!enabled || r.disabled !== true));
-}
-function configFiles(group, opts) {
-  const dir = `groups/${group}/local/cribl`;
-  return [`${dir}/pipelines/route.yml`, ...opts.router ? [`${dir}/outputs.yml`] : [], ...opts.input ? [`${dir}/inputs.yml`] : []];
-}
-function statusPaths(st) {
-  const renamed = (st.renamed ?? []).flatMap((r) => typeof r === "string" ? [r] : [r.from, r.to].filter((x) => !!x));
-  return [...st.modified ?? [], ...st.created ?? [], ...st.deleted ?? [], ...st.not_added ?? [], ...st.staged ?? [], ...st.conflicted ?? [], ...renamed];
-}
-function pendingConflicts(st, files) {
-  if (!st)
-    return [];
-  const pending = new Set(statusPaths(st));
-  return files.filter((f) => pending.has(f));
-}
-function uncommittedPaths(st) {
-  return new Set(st ? statusPaths(st) : []);
-}
-function undeployedChanges(group, changedSinceDeployed, st) {
-  if (!changedSinceDeployed)
-    return [];
-  const pending = uncommittedPaths(st);
-  const dir = `groups/${group}/`;
-  return [...new Set(changedSinceDeployed)].filter((f) => f.startsWith(dir) && !pending.has(f)).sort();
-}
-function shortFiles(files, group) {
-  return files.map((f) => group ? f.replace(`groups/${group}/local/cribl/`, "") : f.replace(/^groups\/[^/]+\/local\/cribl\//, "")).join(", ");
-}
-function cleanupLabel(mode) {
-  return mode === "remove" ? "removed" : mode === "disable" ? "disabled" : "kept";
 }
 
 // shared/runs.ts
@@ -3526,6 +3666,8 @@ function needsEngine(run) {
   if (run.streamSetup?.some((s) => s.cleanup === "pending" || s.cleanup === "running") && FINISHED2.has(run.status))
     return true;
   if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED2.has(run.status))
+    return true;
+  if ((run.arrivalCheck?.state === "pending" || run.arrivalCheck?.state === "running") && FINISHED2.has(run.status))
     return true;
   if (run.lateCheck?.state === "running" && FINISHED2.has(run.status))
     return true;
@@ -3988,6 +4130,166 @@ async function runLateRecount(run, deps) {
   log(run, deps.now(), grew.length || failed ? "warn" : "info", `Late recount: ${describeLate(lc)}${failed ? ` ${failed} count ${failed === 1 ? "search" : "searches"} failed.` : ""}`);
 }
 
+// shared/engine/arrival.ts
+var CHECKED = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "canceled", "failed"]);
+var utc = (ms2) => new Date(ms2).toISOString().replace("T", " ").slice(0, 19);
+function scheduleArrival(run, now) {
+  if (run.arrivalCheck || !CHECKED.has(run.status) || !arrivalApplies(run.config))
+    return;
+  const sentAt = lastSentAt(run);
+  if (!sentAt)
+    return;
+  const targets = arrivalTargets(run);
+  if (!targets.length || targets.every((t) => t.expected === 0))
+    return;
+  const waitSeconds = arrivalWaitSeconds(run.config);
+  const dueAt = sentAt + waitSeconds * 1e3;
+  run.arrivalCheck = { state: "pending", dueAt, waitSeconds, sentAt, targets };
+  log(run, now, "info", `Checking that the events arrived in Lake at ${utc(dueAt)} UTC, ${waitText(waitSeconds)} after the last send: Stream stages events for ${[...new Set(targets.map((t) => t.outputId))].join(", ")} and writes each file to Lake only when it closes. Until then the run is not fully verified, and its Stream cleanup waits.`);
+}
+function arrivalDue(run, now) {
+  const ac = run.arrivalCheck;
+  if (!ac)
+    return false;
+  if (ac.state === "pending")
+    return ac.dueAt <= now;
+  return ac.state === "running" && (ac.nextAt ?? 0) <= now;
+}
+function arrivalHolding(run) {
+  const s = run.arrivalCheck?.state;
+  return s === "pending" || s === "running";
+}
+async function prepare(run, deps, now) {
+  const ac = run.arrivalCheck;
+  for (const group of [...new Set(ac.targets.map((t) => t.group))]) {
+    if (deps.canSpend && !deps.canSpend(1))
+      return false;
+    let outputs;
+    try {
+      outputs = await deps.api.streamOutputs(group);
+    } catch (e) {
+      for (const t of ac.targets.filter((x) => x.group === group && !x.dataset))
+        t.error = `Couldn't read the Destination ${t.outputId} in Worker Group ${group}: ${errMessage(e)}`;
+      continue;
+    }
+    for (const t of ac.targets.filter((x) => x.group === group)) {
+      const o = outputs.find((x) => x.id === t.outputId);
+      if (!o) {
+        if (!t.dataset)
+          t.error = `The Destination ${t.outputId} is no longer in Worker Group ${group}, so its dataset is unknown.`;
+        continue;
+      }
+      if (!t.dataset && typeof o.destPath === "string" && o.destPath)
+        t.dataset = o.destPath;
+      if (!t.dataset)
+        t.error = `The Destination ${t.outputId} writes to a dataset chosen per event, so the app can't count it. Search the Lake dataset yourself.`;
+      const open = Number(o.maxFileOpenTimeSec);
+      if (Number.isFinite(open) && open > ac.waitSeconds) {
+        const longer = Math.min(LAKE_ARRIVAL_MAX_SECONDS, Math.round(open));
+        if (longer > ac.waitSeconds) {
+          ac.waitSeconds = longer;
+          ac.dueAt = ac.sentAt + longer * 1e3;
+          log(run, now, "info", `The Destination ${t.outputId} keeps files open up to ${waitText(Math.round(open))} (Max file open time), so the Lake check waits ${waitText(longer)} after the last send, until ${utc(ac.dueAt)} UTC.`);
+        }
+      }
+    }
+  }
+  return true;
+}
+async function runArrival(run, deps) {
+  const ac = run.arrivalCheck;
+  const now = deps.now();
+  if (ac.state === "pending") {
+    if (!await prepare(run, deps, now))
+      return;
+    if (ac.dueAt > now)
+      return;
+    ac.state = "running";
+    ac.startedAt = now;
+    ac.giveUpAt = now + ARRIVAL_SETTLE_MS;
+    const fresh = new Map(arrivalTargets(run).map((t) => [`${t.key}|${t.outputId}`, t.expected]));
+    for (const t of ac.targets)
+      t.expected ??= fresh.get(`${t.key}|${t.outputId}`);
+  }
+  for (const t of ac.targets) {
+    if (!t.jobId)
+      continue;
+    if (deps.canSpend && !deps.canSpend(3))
+      return;
+    let status;
+    try {
+      status = await deps.api.jobStatus(t.jobId);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        delete t.jobId;
+        t.error = "The count search no longer exists.";
+      }
+      continue;
+    }
+    if (!isTerminalJobStatus(status))
+      continue;
+    const jobId = t.jobId;
+    delete t.jobId;
+    if (status !== "completed") {
+      const reason = await deps.api.jobFailureReason(jobId).catch(() => void 0) ?? `The count search ${status}.`;
+      if (isQueueFull(reason))
+        t.tries = Math.max(0, (t.tries ?? 1) - 1);
+      t.error = reason;
+      continue;
+    }
+    try {
+      const n3 = Number((await deps.api.results(jobId, 10)).rows[0]?.n ?? 0);
+      if (Number.isFinite(n3)) {
+        t.found = n3;
+        t.tries = 0;
+        delete t.error;
+      } else
+        t.error = "The count search returned no number.";
+    } catch (e) {
+      t.error = `Could not read the count: ${errMessage(e)}`;
+    }
+  }
+  const late = now >= (ac.giveUpAt ?? Infinity);
+  if (late) {
+    for (const t of ac.targets)
+      if (!t.jobId && !targetDone(t))
+        t.stable = true;
+  }
+  if ((ac.nextAt ?? 0) <= now && !late) {
+    const [earliest, latest] = arrivalRange(run.config, now);
+    let launched = false;
+    for (const t of ac.targets) {
+      if (t.jobId || targetDone(t) || !t.dataset)
+        continue;
+      if (deps.canSpend && !deps.canSpend(4))
+        return;
+      t.tries = (t.tries ?? 0) + 1;
+      try {
+        t.jobId = await deps.api.createJob(arrivalCountQuery(t.dataset, t.marker), earliest, latest);
+        launched = true;
+      } catch (e) {
+        t.error = errMessage(e);
+        if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
+          t.tries -= 1;
+          return;
+        }
+        if ((t.tries ?? 0) >= ARRIVAL_TRIES)
+          t.stable = true;
+      }
+    }
+    if (launched)
+      ac.nextAt = now + ARRIVAL_RECOUNT_MS;
+  }
+  if (ac.targets.some((t) => t.jobId || !targetDone(t)))
+    return;
+  ac.finishedAt = deps.now();
+  delete ac.nextAt;
+  const counted = ac.targets.filter((t) => t.found !== void 0);
+  ac.state = counted.length ? "completed" : "failed";
+  const missing = ac.targets.some((t) => t.found !== void 0 && t.expected !== void 0 && t.found < t.expected);
+  log(run, ac.finishedAt, missing || !counted.length ? "warn" : "info", `Lake arrival: ${describeArrival(ac)}${missing ? " Events still missing after the wait can arrive later (search the dataset again), or were dropped by a Pipeline or the Destination: check its Status in Stream." : ""}`);
+}
+
 // shared/engine/stream.ts
 function routingOf(run, s) {
   return routedTargets(run.config).find((t) => t.key === s.key)?.send.routing;
@@ -3995,8 +4297,17 @@ function routingOf(run, s) {
 function routingPending(run) {
   return (run.streamSetup ?? []).filter((s) => s.state === "pending");
 }
+function cleanupHeldForLake(run, now) {
+  if (arrivalHolding(run))
+    return true;
+  if (run.arrivalCheck || !stagedLakeOutputs(run.config).length)
+    return false;
+  const sent = lastSentAt(run);
+  return !!sent && sent + LAKE_ARRIVAL_MIN_SECONDS * 1e3 > now;
+}
 function routingCleanupDue(run, now) {
-  return (run.streamSetup ?? []).some((s) => (s.cleanup === "pending" || s.cleanup === "running") && (s.retryAt ?? 0) <= now || cleanupWatchDue(s, now));
+  const held = cleanupHeldForLake(run, now);
+  return (run.streamSetup ?? []).some((s) => !held && (s.cleanup === "pending" || s.cleanup === "running") && (s.retryAt ?? 0) <= now || cleanupWatchDue(s, now));
 }
 var CLEANUP_WATCH_MS = 24 * 36e5;
 function cleanupWatching(s) {
@@ -4265,6 +4576,12 @@ async function changeRoutingTable(deps, group, change, landed) {
   }
 }
 async function cleanupStreamRouting(run, deps) {
+  if (cleanupHeldForLake(run, deps.now())) {
+    if (!run.log.some((l) => l.message.startsWith("Stream cleanup waits"))) {
+      log(run, deps.now(), "info", "Stream cleanup waits until the events have landed in Lake: Stream writes staged files to a Lake Destination only when they close, and the cleanup can remove that Destination.");
+    }
+    return;
+  }
   for (const s of run.streamSetup ?? []) {
     if (s.cleanup !== "pending" && s.cleanup !== "running")
       continue;
@@ -4393,7 +4710,8 @@ async function stepRun(input, deps) {
   const alertDue = TERMINAL.has(input.status) && !!input.config.alert && !input.alerted;
   const cleanupDue = TERMINAL.has(input.status) && routingCleanupDue(input, deps.now());
   const lateDue = TERMINAL.has(input.status) && lateRecountDue(input, deps.now());
-  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue)
+  const arrival = TERMINAL.has(input.status) && arrivalDue(input, deps.now());
+  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival)
     return { run: input, changed: false };
   const run = clone(input);
   const before = JSON.stringify(run);
@@ -4458,6 +4776,10 @@ async function stepRun(input, deps) {
       else
         await sendAndCleanup(run, deps);
     }
+    if (TERMINAL.has(run.status))
+      scheduleArrival(run, deps.now());
+    if (TERMINAL.has(run.status) && arrivalDue(run, deps.now()))
+      await runArrival(run, deps);
     if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now())) {
       await cleanupStreamRouting(run, deps);
       await checkCleanupLive(run, deps);
@@ -4476,6 +4798,8 @@ async function stepRun(input, deps) {
   return finish(run, before, now, deps);
 }
 async function finishAfterAlert(run, before, now, deps) {
+  if (TERMINAL.has(run.status))
+    scheduleArrival(run, deps.now());
   if (TERMINAL.has(run.status) && routingCleanupDue(run, deps.now())) {
     await cleanupStreamRouting(run, deps).catch(() => void 0);
     await checkCleanupLive(run, deps).catch(() => void 0);
@@ -4591,8 +4915,8 @@ async function checkCounts(run, deps) {
   Object.assign(cc, compareCounts(run, leaves), { finishedAt: now });
   const failedChecks = leaves.filter((c) => c.status === "completed" && c.check?.source === void 0).length;
   cc.state = failedChecks && !cc.checked ? "failed" : "completed";
-  const line = describeCheck(cc);
-  log(run, now, cc.mismatched?.length || failedChecks ? "warn" : "info", `Verify counts: ${line}${failedChecks ? ` ${failedChecks} count ${failedChecks === 1 ? "search" : "searches"} failed.` : ""}`);
+  const line2 = describeCheck(cc);
+  log(run, now, cc.mismatched?.length || failedChecks ? "warn" : "info", `Verify counts: ${line2}${failedChecks ? ` ${failedChecks} count ${failedChecks === 1 ? "search" : "searches"} failed.` : ""}`);
   for (const id of cc.mismatched ?? []) {
     const c = leaves.find((x) => x.id === id);
     const got = deliveredCount(run, c);
@@ -5260,6 +5584,7 @@ async function refreshCounts(run, deps) {
 // shared/engine/commands.ts
 function clearLateCheck(run) {
   delete run.lateCheck;
+  delete run.arrivalCheck;
   for (const c of run.chunks)
     delete c.late;
 }
