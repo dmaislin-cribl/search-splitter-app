@@ -1130,7 +1130,7 @@ function isUnstarted(c) {
   return c.status === "pending" && c.attempts === 0 && !c.jobId && !c.lastJobId;
 }
 function replanUnstarted(chunks, size, prefix) {
-  if (!(size > 0))
+  if (!(size > 0) || chunks.some((c) => c.sourceJobId))
     return { chunks, removed: 0, added: 0 };
   const leaves = leafChunks(chunks);
   const stretches = [];
@@ -1162,6 +1162,69 @@ function replanUnstarted(chunks, size, prefix) {
       added.push({ ...c, id: nextId() });
   const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
   return { chunks: out, removed: drop.size, added: added.length };
+}
+
+// shared/historySource.ts
+var HISTORY_QUERY = 'dataset="$vt_results"';
+var HISTORY_MAX_JOBS = 5e3;
+var cleanId = (id) => id.replace(/["\\\s]/g, "");
+function isJobId(id) {
+  return /^\d{10,}\.[A-Za-z0-9]+$/.test(id.trim());
+}
+function isHistoryRun(config) {
+  return config.source?.kind === "history";
+}
+function historyQuery(jobId) {
+  return `dataset="$vt_results" jobId="${cleanId(jobId)}"`;
+}
+function chunkSourceQuery(config, chunk) {
+  if (!isHistoryRun(config))
+    return config.query;
+  if (!chunk?.sourceJobId)
+    throw new Error("A history run chunk needs the search job it reads.");
+  return historyQuery(chunk.sourceJobId);
+}
+function historyChunks(source) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const j of source.jobs) {
+    const id = cleanId(j.jobId);
+    if (!id || seen.has(id))
+      continue;
+    seen.add(id);
+    out.push({ id: `h${out.length + 1}`, earliest: j.earliest, latest: Math.max(j.latest, j.earliest + 1), status: "pending", attempts: 0, sourceJobId: id });
+  }
+  return out;
+}
+function historyRange(jobs) {
+  if (!jobs.length)
+    return { earliest: 0, latest: 1 };
+  const earliest = Math.min(...jobs.map((j) => j.earliest));
+  return { earliest, latest: Math.max(earliest + 1, ...jobs.map((j) => j.latest)) };
+}
+function asHistoryRun(config, jobs, from) {
+  const { earliest, latest } = historyRange(jobs);
+  const source = { kind: "history", jobs: jobs.map((j) => ({ ...j, jobId: cleanId(j.jobId) })), ...from ? { from } : {} };
+  const c = { ...config, source, query: HISTORY_QUERY, earliest, latest, autoSplit: false, adaptive: void 0, lateRecountMinutes: void 0, targetEvents: void 0 };
+  c.chunkSeconds = Math.max(1, latest - earliest);
+  c.chunkLabel = `${historyChunks(source).length} saved searches`;
+  return c;
+}
+function validateHistory(config) {
+  if (!isHistoryRun(config))
+    return [];
+  const out = [];
+  const jobs = config.source.jobs;
+  if (!jobs.length)
+    out.push("Pick at least one search from Search history.");
+  if (jobs.length > HISTORY_MAX_JOBS)
+    out.push(`A history run takes at most ${HISTORY_MAX_JOBS.toLocaleString("en-US")} searches; pick fewer or start more than one run.`);
+  const bad = jobs.filter((j) => !isJobId(j.jobId));
+  if (bad.length)
+    out.push(`These don't look like Cribl Search job ids: ${bad.slice(0, 5).map((j) => j.jobId).join(", ")}${bad.length > 5 ? ", \u2026" : ""}.`);
+  if (config.delivery === "search")
+    out.push("Sending history results needs a destination: Direct to Stream, Lake cache, Export to Lake or Export to Lakehouse. The results are already in Search history.");
+  return out;
 }
 
 // shared/types.ts
@@ -1471,11 +1534,11 @@ function resultsLimitPrefix(maxResults) {
     throw new Error("The results limit must be a whole number from 1 to 10,000,000.");
   return `set max_results_per_search=${maxResults}; `;
 }
-function chunkQuery(config, runId, cacheTag) {
-  return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag);
+function chunkQuery(config, runId, cacheTag, chunk) {
+  return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag, chunk);
 }
-function chunkStages(config, runId, cacheTag) {
-  const base = withExtraFields(config.query, config.extraFields, config.tags, config.eventTime);
+function chunkStages(config, runId, cacheTag, chunk) {
+  const base = withExtraFields(chunkSourceQuery(config, chunk), config.extraFields, config.tags, config.eventTime);
   switch (config.delivery) {
     case "search":
       return base;
@@ -1923,7 +1986,19 @@ function alertEvents(alert) {
     return ALERT_EVENT_ORDER.filter((e) => alert.events.includes(e));
   return alert.on === "always" ? ["failure", "success"] : ["failure"];
 }
-var ALERT_EVENT_ORDER = ["failure", "cache_ready", "success"];
+var ALERT_EVENT_ORDER = ["failure", "progress", "cache_ready", "success"];
+var PROGRESS_EVERY_JOBS = 25;
+var PROGRESS_EVERY_MINUTES = 30;
+var PROGRESS_MIN_GAP_MS = 5 * 6e4;
+var PROGRESS_JOBS_RANGE = [1, 1e4];
+var PROGRESS_MINUTES_RANGE = [5, 1440];
+var clampInt = (v, [lo, hi], dflt) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : dflt;
+function progressCadence(alert) {
+  return {
+    jobs: clampInt(alert?.progressEveryJobs, PROGRESS_JOBS_RANGE, PROGRESS_EVERY_JOBS),
+    minutes: clampInt(alert?.progressEveryMinutes, PROGRESS_MINUTES_RANGE, PROGRESS_EVERY_MINUTES)
+  };
+}
 var NOTIFY_TYPES = {
   webhook: "Webhook",
   slack: "Slack",
@@ -2088,52 +2163,6 @@ function redactUrl(u) {
   return m ? `${m[1]}${m[2] ? "/\u2026" : ""}` : u;
 }
 
-// shared/engine/core.ts
-var LAUNCH_GRACE_MS = 2 * 6e4;
-var VERIFY_DEADLINE_MS = 15 * 6e4;
-var MAX_LOG = 300;
-var MAX_TEXT = 600;
-var clip = (t2) => t2.length > MAX_TEXT ? `${t2.slice(0, MAX_TEXT - 1)}\u2026` : t2;
-function log(run, at, level, message, chunkId) {
-  run.log.push({ at, level, message: clip(message), ...chunkId ? { chunkId } : {} });
-  if (run.log.length > MAX_LOG)
-    run.log.splice(0, run.log.length - MAX_LOG);
-}
-var clone = (v) => JSON.parse(JSON.stringify(v));
-function isChunkTerminal(c) {
-  return c.status === "completed" || c.status === "failed" || c.status === "canceled" || c.status === "split";
-}
-function resetChunk(c) {
-  c.tries = Math.max(c.tries ?? 0, c.attempts);
-  c.status = "pending";
-  c.attempts = 0;
-  for (const k of [
-    "notBefore",
-    "jobId",
-    "jobStatus",
-    "cacheTag",
-    "eventCount",
-    "sentCount",
-    "droppedCount",
-    "maybeTruncated",
-    "countIsMinimum",
-    "error",
-    "startedAt",
-    "completedAt",
-    "launchedAt",
-    "pollErrors",
-    "throttles",
-    "check",
-    "writtenCount",
-    "progress",
-    "bytesRead",
-    "eventsScanned"
-  ]) {
-    delete c[k];
-  }
-}
-var CREATE_RETRY_MS = 15 * 6e4;
-
 // shared/schema.ts
 var REF = String.raw`(?:\[\s*"(?:[^"\\]|\\.)*"\s*\]|[A-Za-z_][A-Za-z0-9_.]*)`;
 var DS_EQ = String.raw`dataset\s*==\s*("(?:[^"\\]|\\.)*")`;
@@ -2185,6 +2214,7 @@ var DEFAULT_LAUNCH_GAP_SECONDS = 10;
 var FLOW_MIN_WINDOW_MS = 5 * 6e4;
 var FLOW_MAX_WINDOW_MS = 30 * 6e4;
 var FLOW_HOLD_MS = 15 * 6e4;
+var PROGRESS_FIRST_MS = 2 * 6e4;
 
 // shared/limits.ts
 function rowLimitApplies(config) {
@@ -2197,6 +2227,52 @@ function rowLimitApplies(config) {
 function keptResultsCapCount(config) {
   return config.delivery === "export" && config.export?.kind === "lake" && !!config.export.tee;
 }
+
+// shared/engine/core.ts
+var LAUNCH_GRACE_MS = 2 * 6e4;
+var VERIFY_DEADLINE_MS = 15 * 6e4;
+var MAX_LOG = 300;
+var MAX_TEXT = 600;
+var clip = (t2) => t2.length > MAX_TEXT ? `${t2.slice(0, MAX_TEXT - 1)}\u2026` : t2;
+function log(run, at, level, message, chunkId) {
+  run.log.push({ at, level, message: clip(message), ...chunkId ? { chunkId } : {} });
+  if (run.log.length > MAX_LOG)
+    run.log.splice(0, run.log.length - MAX_LOG);
+}
+var clone = (v) => JSON.parse(JSON.stringify(v));
+function isChunkTerminal(c) {
+  return c.status === "completed" || c.status === "failed" || c.status === "canceled" || c.status === "split";
+}
+function resetChunk(c) {
+  c.tries = Math.max(c.tries ?? 0, c.attempts);
+  c.status = "pending";
+  c.attempts = 0;
+  for (const k of [
+    "notBefore",
+    "jobId",
+    "jobStatus",
+    "cacheTag",
+    "eventCount",
+    "sentCount",
+    "droppedCount",
+    "maybeTruncated",
+    "countIsMinimum",
+    "error",
+    "startedAt",
+    "completedAt",
+    "launchedAt",
+    "pollErrors",
+    "throttles",
+    "check",
+    "writtenCount",
+    "progress",
+    "bytesRead",
+    "eventsScanned"
+  ]) {
+    delete c[k];
+  }
+}
+var CREATE_RETRY_MS = 15 * 6e4;
 
 // shared/engine/chunks.ts
 function rememberCancel(run, jobId) {
@@ -2526,9 +2602,11 @@ function linkRuns(runs, mode, now, staggerMinutes = DEFAULT_STAGGER_MINUTES) {
 }
 function activeLoad(summaries, now = Date.now()) {
   const live = summaries.filter((s) => s.status === "running" && !s.after && !(s.startAt && s.startAt > now));
+  const known = live.filter((s) => s.running !== void 0);
   return {
     runs: live.length,
     searches: live.reduce((n2, s) => n2 + (s.concurrency ?? 1), 0),
+    ...known.length === live.length && live.length ? { runningNow: known.reduce((n2, s) => n2 + s.running, 0) } : {},
     names: live.map((s) => s.name),
     latestId: live[0]?.id
   };
@@ -2551,8 +2629,10 @@ function startAdvice(p) {
   const peak = p.active.searches + newSearches;
   const lines = [];
   const cap = `${capacity} searches at a time (${capacityFrom === "usage group" ? "your Usage Group limit" : "Settings' most parallel searches at a time; the app could not read your Usage Group's limit"})`;
-  if (p.active.runs)
-    lines.push(`${p.active.runs} ${p.active.runs === 1 ? "run is" : "runs are"} already using about ${p.active.searches} ${p.active.searches === 1 ? "search" : "searches"} at a time.`);
+  if (p.active.runs) {
+    const now = p.active.runningNow;
+    lines.push(`${p.active.runs} ${p.active.runs === 1 ? "run is" : "runs are"} going, set to use up to ${p.active.searches} ${p.active.searches === 1 ? "search" : "searches"} at a time${now !== void 0 ? `; ${now} ${now === 1 ? "search is" : "searches are"} running right now` : ""}.`);
+  }
   if (peak <= capacity) {
     if (p.runs > 1) {
       lines.push(`All ${p.runs} together would use about ${peak} searches at a time, within ${cap}.`);
@@ -2606,6 +2686,7 @@ function validateSetup(config, settings) {
   for (const i of checkQuery(config.query, config.delivery))
     if (i.level === "error")
       errors.push(i.message);
+  errors.push(...validateHistory(config));
   step = 1;
   if (!(config.latest > config.earliest))
     errors.push("The end time must be after the start time.");
@@ -2700,7 +2781,7 @@ function createRun(config, engine, id, now, createdBy) {
     config,
     engine,
     status: "running",
-    chunks: planChunks(config.earliest, config.latest, config.chunkSeconds),
+    chunks: config.source?.kind === "history" ? historyChunks(config.source) : planChunks(config.earliest, config.latest, config.chunkSeconds),
     cache: config.delivery === "lake" ? { create: "pending", verify: "pending", send: "pending", cleanup: "pending" } : config.delivery === "export" ? {
       create: config.export?.create ? "pending" : "skipped",
       verify: config.export?.tag ? "pending" : "skipped",
@@ -2718,6 +2799,16 @@ function createRun(config, engine, id, now, createdBy) {
   };
 }
 function splitIntoParts(config, maxChunks) {
+  if (config.source?.kind === "history") {
+    const jobs = config.source.jobs;
+    if (jobs.length <= maxChunks || maxChunks < 1)
+      return [config];
+    const parts2 = Math.ceil(jobs.length / maxChunks);
+    return Array.from({ length: parts2 }, (_, i) => {
+      const slice = jobs.slice(i * maxChunks, (i + 1) * maxChunks);
+      return { ...asHistoryRun(config, slice, config.source.from), name: `${config.name} (part ${i + 1} of ${parts2})` };
+    });
+  }
   const total = countChunks(config.earliest, config.latest, config.chunkSeconds);
   if (total <= maxChunks || maxChunks < 1)
     return [config];
@@ -2753,6 +2844,8 @@ function sharesTarget(a, b) {
 }
 var normalizeQuery = (q) => q.replace(/\s+/g, " ").trim().toLowerCase();
 function findOverlaps(config, summaries, target) {
+  if (config.source)
+    return [];
   if (!target || config.delivery !== "direct" && config.delivery !== "export" && config.delivery !== "lake")
     return [];
   const q = normalizeQuery(config.query);
@@ -2921,7 +3014,10 @@ function summarize(run) {
   let events = 0;
   let hasEvents = false;
   const leaves = leafChunks(run.chunks);
+  let running = 0;
   for (const c of leaves) {
+    if (c.status === "running" || c.status === "launching")
+      running++;
     if (c.status === "completed")
       done++;
     if (c.status === "failed")
@@ -2942,6 +3038,7 @@ function summarize(run) {
     latest: run.config.latest,
     timeZone: run.config.timeZone,
     chunkLabel: run.config.chunkLabel,
+    running,
     total: leaves.length,
     done,
     failed,
@@ -3482,7 +3579,9 @@ async function applyCommand(input, cmd, deps2) {
         parts.push(`${run.config.concurrency} at a time`);
       }
       if (cmd.chunkSeconds && cmd.chunkSeconds > 0 && cmd.chunkSeconds !== run.config.chunkSeconds) {
-        if (run.status !== "paused") {
+        if (run.config.source) {
+          log(run, now, "warn", "Chunk size not changed: each chunk of a history run is one whole search from Search history.");
+        } else if (run.status !== "paused") {
           log(run, now, "warn", "Chunk size not changed: pause the run first.");
         } else {
           const r = replanUnstarted(run.chunks, cmd.chunkSeconds, `r${now.toString(36)}_`);
@@ -3788,7 +3887,7 @@ function chunkQueries(config, runId, chunks, limit = 500) {
     id: c.id,
     earliest: c.earliest,
     latest: c.latest,
-    query: chunkQuery(config, runId, needsTag ? c.cacheTag ?? TAG_PLACEHOLDER : void 0)
+    query: chunkQuery(config, runId, needsTag ? c.cacheTag ?? TAG_PLACEHOLDER : void 0, c)
   }));
 }
 var iso = (sec) => new Date(sec * 1e3).toISOString().replace(".000Z", "Z");
@@ -4407,9 +4506,11 @@ function configFromSpec(spec, settings, opts) {
   const lakeVersion = spec.lakeVersion ?? "v2";
   const retention = spec.retentionDays ?? 30;
   const suffix = spec.datasetSuffix ?? true;
-  const alertEvs = spec.alertEvents?.length ? ["failure", "cache_ready", "success"].filter((e) => spec.alertEvents.includes(e) && (e !== "cache_ready" || delivery === "lake")) : spec.alert === "always" ? ["failure", "success"] : spec.alert === "failure" ? ["failure"] : [];
+  const alertEvs = spec.alertEvents?.length ? ["failure", "progress", "cache_ready", "success"].filter((e) => spec.alertEvents.includes(e) && (e !== "cache_ready" || delivery === "lake")) : spec.alert === "always" ? ["failure", "success"] : spec.alert === "failure" ? ["failure"] : [];
+  const cadence = alertEvs.includes("progress") ? progressCadence(spec) : void 0;
   const alert = alertEvs.length ? {
     events: alertEvs,
+    ...cadence ? { progressEveryJobs: cadence.jobs, progressEveryMinutes: cadence.minutes } : {},
     ...spec.alertTargets?.length ? { notify: spec.alertTargets.filter((t2) => t2?.id).map((t2) => ({ id: String(t2.id), ...t2.type ? { type: String(t2.type) } : {}, ...t2.to ? { to: String(t2.to) } : {} })) } : {},
     ...spec.alertUrl ? { send: { group: CUSTOM_URL_GROUP, url: spec.alertUrl.trim() } } : spec.alertGroup ? { send: { group: spec.alertGroup } } : {}
   } : void 0;
@@ -4524,6 +4625,7 @@ function configSummary(c) {
     stallMinutes: c.stallMinutes ?? 0,
     tuneConcurrency: !!c.tuneConcurrency,
     alertEvents: alertEvents(c.alert),
+    ...alertEvents(c.alert).includes("progress") ? { progressEveryJobs: c.alert?.progressEveryJobs, progressEveryMinutes: c.alert?.progressEveryMinutes } : {},
     alertTargets: c.alert?.notify?.map((t2) => t2.id),
     verifyCounts: !!c.verifyCounts,
     lateRecountMinutes: c.lateRecountMinutes ?? 0,
@@ -4606,7 +4708,9 @@ var SPEC_SCHEMA = {
     tags: { type: "array", items: { type: "string" }, description: "Tags written to ss_tags; tokens {YYmmddHH} {YYYYmmdd} {run}." },
     alert: { type: "string", enum: ["off", "failure", "always"], description: "Older form of alertEvents." },
     stageMessages: { type: "boolean", description: "Post a short Cribl System Message (the bell) at each stage: started, on hold in Stream, ready to deliver, delivering, finished or failed. Default true." },
-    alertEvents: { type: "array", items: { type: "string", enum: ["failure", "success", "cache_ready"] }, description: "What to alert on, any combination: failure (fails or finishes with errors), success (finishes with no errors; lake: delivered to the destinations), cache_ready (lake only: the cache is complete and checked, before delivery). Empty = no alert." },
+    alertEvents: { type: "array", items: { type: "string", enum: ["failure", "success", "cache_ready", "progress"] }, description: "What to alert on, any combination: failure (fails or finishes with errors), success (finishes with no errors; lake: delivered to the destinations; a run routed to a Lake Destination sends it after the Lake arrival check, saying whether the events landed), cache_ready (lake only: the cache is complete and checked, before delivery), progress (while it runs: a digest of the jobs finished since the last one, every progressEveryJobs jobs or progressEveryMinutes minutes, at least 5 minutes apart; each digest is one saved search). Empty = no alert." },
+    progressEveryJobs: { type: "integer", minimum: 1, maximum: 1e4, description: "progress alerts: a digest once this many more jobs have finished. Default 25." },
+    progressEveryMinutes: { type: "integer", minimum: 5, maximum: 1440, description: "progress alerts: or once this many minutes have passed with at least one more job finished. Default 30." },
     verifyCounts: { type: "boolean", description: "After the run, count what the query matches in each chunk and compare with what was delivered (exact per chunk for Lake and tagged exports). One extra count search per chunk. Lake runs check before Send." },
     checkLakeArrival: { type: "boolean", description: "Only for runs routed to a Cribl Lake Destination through Stream. Default true: after the last send, wait for Stream to close its staged files (lakeArrivalWaitSeconds), then count the run's events in each Lake dataset and compare with what was sent. Adds at least 5 minutes before the run is fully verified; tell the user." },
     lakeArrivalWaitSeconds: { type: "integer", minimum: 300, maximum: 3600, description: "Seconds to wait after the last send before counting in Lake. At least 300 (Stream's default Max file open time for a Lake Destination, the default); the app waits longer by itself if the Destination keeps files open longer." },
