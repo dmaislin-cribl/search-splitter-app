@@ -571,6 +571,55 @@ var CriblApi = class {
     const files = await Promise.all(newer.map((c) => this.commitFilesOf(group, c.hash)));
     return [...new Set(files.flat())].sort();
   }
+  /**
+   * Commits only the given files in the group (effective config), when the user presses Commit and
+   * deploy on the run page after reviewing them. Leader-level commit with the group named in the
+   * body, as Cribl's own Terraform provider does (Cribl refuses `effective` without `group`).
+   * Returns the commit id, or undefined when there was nothing to commit.
+   */
+  async commitFiles(group, files, message) {
+    if (!files.length)
+      throw new Error("No files to commit.");
+    const body = JSON.stringify({ message, group, effective: true, files });
+    let res = await this.call("/version/commit", { method: "POST", headers: { "content-type": "application/json" }, body });
+    if (res.status === 404 || res.status === 405)
+      res = await this.call(this.gp(group, "/version/commit"), { method: "POST", headers: { "content-type": "application/json" }, body });
+    if (!res.ok)
+      return toError(res);
+    const c = (await res.json())?.items?.[0]?.commit;
+    return typeof c === "string" && c ? c : void 0;
+  }
+  /** Deploys a commit to a Stream Worker Group (POST; the older PATCH forms as a fallback). */
+  async deployGroup(group, version) {
+    const path = `/products/stream/groups/${encodeURIComponent(group)}/deploy`;
+    const init = { headers: { "content-type": "application/json" }, body: JSON.stringify({ version }) };
+    const res = await this.call(path, { method: "POST", ...init });
+    if (res.ok)
+      return;
+    if (res.status !== 404 && res.status !== 405)
+      return toError(res);
+    const old = await this.call(path, { method: "PATCH", ...init });
+    if (old.ok)
+      return;
+    if (old.status !== 404 && old.status !== 405)
+      return toError(old);
+    const legacy = await this.call(`/master/groups/${encodeURIComponent(group)}/deploy`, { method: "PATCH", ...init });
+    if (!legacy.ok)
+      return toError(legacy);
+  }
+  /**
+   * The uncommitted changes to one config file, against the last commit (GET /m/<group>/version/diff
+   * ?filename=, Cribl's `git diff HEAD -- file`), as lines starting with +, - or a space. Undefined
+   * when Cribl doesn't offer it.
+   */
+  async versionDiff(group, file) {
+    const res = await this.call(this.gp(group, `/version/diff?commit=HEAD&diffLineLimit=400&filename=${encodeURIComponent(file)}`));
+    if (res.status === 404 || res.status === 501)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    return diffLines((await res.json())?.items?.[0]?.diffJson);
+  }
   /** The files one commit changed in a group (GET /m/<group>/version/files?commit=<hash>). */
   async commitFilesOf(group, commit) {
     const res = await this.call(this.gp(group, `/version/files?commit=${encodeURIComponent(commit)}`));
@@ -976,6 +1025,24 @@ function newUuid() {
 }
 var CHANGED_LOG_WINDOW = 100;
 var MAX_CHANGED_COMMITS = 25;
+function diffLines(diffJson) {
+  if (typeof diffJson === "string")
+    return diffJson.split("\n");
+  if (!Array.isArray(diffJson))
+    return void 0;
+  const out = [];
+  for (const f of diffJson) {
+    for (const b of f?.blocks ?? []) {
+      if (b.header)
+        out.push(b.header);
+      for (const l of b.lines ?? []) {
+        const c = String(l.content ?? "");
+        out.push(/^[+\- ]/.test(c) ? c : `${l.type === "insert" ? "+" : l.type === "delete" ? "-" : " "}${c}`);
+      }
+    }
+  }
+  return out;
+}
 function sameCommit(a, b) {
   return !!a && !!b && (a.startsWith(b) || b.startsWith(a));
 }
@@ -1307,7 +1374,10 @@ function sendClause(target) {
     throw new Error(`Invalid Worker Group id: ${target.group}`);
   return `send${tee} group=${target.group}`;
 }
-var EVENT_TIME_DIVISOR = { s: 1, ms: 1e3, us: 1e6, ns: 1e9 };
+var EVENT_TIME_DIVISOR = { s: "1", ms: "1000", us: "1000000", ns: "1000000000" };
+function fieldRef(name) {
+  return `['${name}']`;
+}
 function validateEventTime(et) {
   if (!IDENTIFIER.test(et.field))
     return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
@@ -1321,8 +1391,8 @@ function eventTimeStage(et) {
   const err = validateEventTime(et);
   if (err)
     throw new Error(err);
-  const v = `todouble(${et.field})`;
-  const div = et.unit === "auto" ? `iff(${v} > 1e17, 1e9, iff(${v} > 1e14, 1e6, iff(${v} > 1e11, 1e3, 1)))` : String(EVENT_TIME_DIVISOR[et.unit]);
+  const v = `todouble(${fieldRef(et.field)})`;
+  const div = et.unit === "auto" ? `iff(${v} > 100000000000000000, 1000000000, iff(${v} > 100000000000000, 1000000, iff(${v} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit];
   const value = div === "1" ? v : `${v} / ${div}`;
   return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
 }
@@ -1705,6 +1775,15 @@ function runtimeGrant(message) {
   if (/not allowed to send .*url/i.test(message))
     return "sendToUrl";
   return void 0;
+}
+function isQueryError(e) {
+  if (!(e instanceof ApiError) || e.status !== 400)
+    return false;
+  return /KustoError|mismatched input|no viable alternative|extraneous input|missing .* at|syntax error|parse error/i.test(e.message);
+}
+var QUERY_ERROR = /Cribl Search could not read the query/;
+function queryErrorText(msg) {
+  return `Cribl Search could not read the query: ${msg} Every chunk runs the same query, so the other chunks were not started. Fix the query (Test query on New run shows the error) and start the run again.`;
 }
 function permissionFailure(run, c, now, hint) {
   failAttempt(run, c, now, hint, false);
@@ -2350,7 +2429,17 @@ async function launchChunks(run, deps) {
       }
       const msg = errMessage(e);
       const hint = permissionHint(msg);
-      if (hint) {
+      if (isQueryError(e)) {
+        failAttempt(run, c, now, queryErrorText(msg), false);
+        for (const o of leafChunks(run.chunks)) {
+          if (o === c || o.status !== "pending")
+            continue;
+          o.status = "failed";
+          o.error = "Not started: the query has an error (see the first failed chunk).";
+          o.completedAt = now;
+        }
+        return;
+      } else if (hint) {
         permissionFailure(run, c, now, hint);
         if (run.engine !== deps.engine)
           return;
@@ -2631,27 +2720,28 @@ function routedTargets(config) {
   return out;
 }
 function plannedSetups(runId, config) {
-  return routedTargets(config).filter((t) => t.send.routing?.mode === "route" && t.send.group !== CUSTOM_URL_GROUP).map(({ key, send }) => {
-    const r = send.routing;
-    const group = send.group || "default";
-    const shared = !!r.reuse;
-    const marker = targetMarker(send, runId, key);
-    const id = shared ? `${ROUTE_PREFIX}${marker}` : `${ROUTE_PREFIX}${safe(runId)}_${safe(key)}`;
-    const outputs = shared ? [...r.outputs].sort() : [...r.outputs];
-    return {
-      key,
-      group,
-      marker,
-      routeId: id,
-      routerId: outputs.length > 1 ? id : void 0,
-      outputs,
-      ...shared ? { shared: true } : {},
-      ...r.pipeline && r.pipeline !== PASSTHRU ? { pipeline: r.pipeline } : {},
-      ...r.lakeOutputs?.length ? { lakeOutputs: r.lakeOutputs.map((l) => ({ ...l })) } : {},
-      state: "pending",
-      cleanup: "pending"
-    };
-  });
+  return routedTargets(config).filter((t) => t.send.routing?.mode === "route" && t.send.group !== CUSTOM_URL_GROUP).map(({ key, send }) => setupFor(runId, key, send));
+}
+function setupFor(runId, key, send) {
+  const r = send.routing;
+  const group = send.group || "default";
+  const shared = !!r.reuse;
+  const marker = targetMarker(send, runId, key);
+  const id = shared ? `${ROUTE_PREFIX}${marker}` : `${ROUTE_PREFIX}${safe(runId)}_${safe(key)}`;
+  const outputs = shared ? [...r.outputs].sort() : [...r.outputs];
+  return {
+    key,
+    group,
+    marker,
+    routeId: id,
+    routerId: outputs.length > 1 ? id : void 0,
+    outputs,
+    ...shared ? { shared: true } : {},
+    ...r.pipeline && r.pipeline !== PASSTHRU ? { pipeline: r.pipeline } : {},
+    ...r.lakeOutputs?.length ? { lakeOutputs: r.lakeOutputs.map((l) => ({ ...l })) } : {},
+    state: "pending",
+    cleanup: "pending"
+  };
 }
 var pipelineOf = (s) => s.pipeline || PASSTHRU;
 function buildRoute(s, runName) {
@@ -2745,12 +2835,18 @@ function cleanupLabel(mode) {
 
 // shared/runs.ts
 function validateConfig(config, settings) {
-  const errors = [];
+  return validateSetup(config, settings).map((i) => i.message);
+}
+function validateSetup(config, settings) {
+  const out = [];
+  let step = 0;
+  const errors = { push: (...m) => void out.push(...m.map((message) => ({ step, message }))) };
   if (!config.name.trim())
     errors.push("Give the run a name.");
   for (const i of checkQuery(config.query, config.delivery))
     if (i.level === "error")
       errors.push(i.message);
+  step = 1;
   if (!(config.latest > config.earliest))
     errors.push("The end time must be after the start time.");
   if (!(config.chunkSeconds > 0))
@@ -2759,6 +2855,7 @@ function validateConfig(config, settings) {
   if (n2 > settings.maxChunks) {
     errors.push(`This would create ${n2.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
   }
+  step = 2;
   if (!(config.concurrency >= 1 && config.concurrency <= settings.maxConcurrency)) {
     errors.push(`Run between 1 and ${settings.maxConcurrency} parallel searches at a time.`);
   }
@@ -2767,6 +2864,7 @@ function validateConfig(config, settings) {
     if (e)
       errors.push(e);
   }
+  step = 3;
   if (config.eventTime) {
     const e = validateEventTime(config.eventTime);
     if (e)
@@ -2779,6 +2877,7 @@ function validateConfig(config, settings) {
     if (config.extraFields.some((f) => f.name === config.tags.field))
       errors.push(`"${config.tags.field}" is both an extra field and the tags field. Use one or the other.`);
   }
+  step = 4;
   if (config.alert?.send) {
     const e = validateSendTarget({ ...config.alert.send, tee: false });
     if (e)
@@ -2786,9 +2885,11 @@ function validateConfig(config, settings) {
   }
   for (const e of validateNotify(config.alert?.notify))
     errors.push(`Alert: ${e}`);
+  step = 2;
   if (config.maxResults !== void 0 && !(Number.isInteger(config.maxResults) && config.maxResults >= 1 && config.maxResults <= 1e7)) {
     errors.push("The results limit must be a whole number from 1 to 10,000,000.");
   }
+  step = 3;
   if (config.delivery === "export") {
     if (!config.export)
       errors.push("Choose the dataset to export to.");
@@ -2817,7 +2918,7 @@ function validateConfig(config, settings) {
     else if (!config.lake.exportClause.includes("{dataset}"))
       errors.push("The export operator in Settings must contain {dataset}.");
   }
-  return errors;
+  return out;
 }
 function datasetSuffix(atMs) {
   return `_${new Date(atMs).toISOString().slice(0, 13).replace(/[-T]/g, "")}`;
@@ -3133,6 +3234,17 @@ var RunStore = class {
   async activeRunIds(engine) {
     const prefix = `active/${engine}/`;
     return (await this.kv.keys(prefix)).map((k) => k.slice(prefix.length)).filter(Boolean);
+  }
+  /** Names of active runs (either engine) other than `exceptRunId` whose Stream setup uses this Route. */
+  async runsUsingRoute(routeId, exceptRunId) {
+    const ids = [.../* @__PURE__ */ new Set([...await this.activeRunIds("browser"), ...await this.activeRunIds("backend")])].filter((id) => id !== exceptRunId);
+    const names = [];
+    for (const id of ids) {
+      const r = await this.getRun(id);
+      if (r && needsEngine(r) && (r.streamSetup ?? []).some((s) => s.routeId === routeId))
+        names.push(r.config.name);
+    }
+    return names;
   }
   async summaries() {
     const keys = await this.kv.keys("runs/sum/");
@@ -3742,6 +3854,7 @@ async function setupStreamRouting(run, deps) {
           if (!s.written) {
             const status = await deps.api.versionStatus(s.group);
             const theirs = pendingConflicts(status, files);
+            s.othersInFiles = theirs.length ? theirs : void 0;
             if (theirs.length)
               log(run, now, "warn", `${shortFiles(theirs)} in Worker Group ${s.group} already ${theirs.length === 1 ? "has" : "have"} someone else's uncommitted edits. The run's changes go into the same ${theirs.length === 1 ? "file" : "files"}, so check those edits in Stream before you commit.`);
             s.baseVersion = await deps.api.groupConfigVersion(s.group);
@@ -3888,14 +4001,19 @@ async function cleanupStreamRouting(run, deps) {
     const now = deps.now();
     if ((s.retryAt ?? 0) > now)
       continue;
-    const mode = s.cleanupMode ?? routingOf(run, s)?.cleanup ?? "remove";
+    let mode = s.cleanupMode ?? routingOf(run, s)?.cleanup ?? "remove";
     if (s.shared) {
-      s.cleanup = "skipped";
-      if (s.state === "ready")
-        log(run, now, "info", `Kept the reusable Route ${s.routeId} in Worker Group ${s.group} for later runs. Remove it in Stream when no run needs it.`);
-      continue;
-    }
-    if (!s.written) {
+      const want = s.cleanupMode ?? routingOf(run, s)?.reuseCleanup ?? "keep";
+      const users = want !== "keep" && deps.routeInUse ? await deps.routeInUse(s.routeId, run.id).catch(() => void 0) : void 0;
+      if (want === "keep" || !deps.routeInUse || !users || users.length || s.state !== "ready") {
+        s.cleanup = "skipped";
+        if (s.state === "ready") {
+          log(run, now, "info", want === "keep" ? `Kept the reusable Route ${s.routeId} in Worker Group ${s.group} for later runs. Remove it in Stream when no run needs it.` : users?.length ? `Kept the reusable Route ${s.routeId} in Worker Group ${s.group}: ${users.slice(0, 3).join(", ")}${users.length > 3 ? ` and ${users.length - 3} more` : ""} still ${users.length === 1 ? "uses" : "use"} it. Remove or disable it in Stream once they finish.` : `Kept the reusable Route ${s.routeId} in Worker Group ${s.group}: the app couldn't check whether another run still uses it.`);
+        }
+        continue;
+      }
+      mode = want;
+    } else if (!s.written) {
       s.cleanup = "skipped";
       continue;
     }
@@ -3910,6 +4028,8 @@ async function cleanupStreamRouting(run, deps) {
     s.cleanup = "running";
     try {
       try {
+        const theirs = pendingConflicts(await deps.api.versionStatus(s.group).catch(() => void 0), configFiles(s.group, { router: mode === "remove" && (!!s.routerId || !!s.createdOutputs?.length) }));
+        s.othersInFiles = theirs.length ? theirs : void 0;
         const table = await deps.api.routesTable(s.group);
         if (hasRoute(table, s.routeId, false)) {
           await changeRoutingTable(deps, s.group, (t) => withoutRoute(t, s.routeId, mode), (t) => mode === "remove" ? !hasRoute(t, s.routeId, false) : hasRoute(t, s.routeId, false) && !hasRoute(t, s.routeId));
@@ -4044,6 +4164,9 @@ async function stepRun(input, deps) {
         const anyFailed = leaves.some((c) => c.status !== "completed");
         if (run.countCheck && (run.countCheck.state === "pending" || run.countCheck.state === "running")) {
           await checkCounts(run, deps);
+        } else if (anyFailed && leaves.some((c) => c.error && QUERY_ERROR.test(c.error))) {
+          setFinal(run, "failed", now);
+          log(run, now, "error", "The query has an error, so no chunk ran. Fix it on New run (Test query shows the error) and start again.");
         } else if (anyFailed) {
           setFinal(run, "completed_with_errors", now);
           log(run, now, "warn", "Some chunks did not complete. Use Retry to run them again.");
@@ -5061,8 +5184,16 @@ async function applyCommand(input, cmd, deps) {
         break;
       let n2 = 0;
       for (const x of run.streamSetup ?? []) {
-        if (x.shared)
+        if (x.shared) {
+          if (cmd.cleanupMode && x.state === "ready" && (x.cleanup === "skipped" || x.cleanup === "failed")) {
+            x.cleanup = "pending";
+            x.cleanupMode = cmd.cleanupMode;
+            delete x.error;
+            routingRetryDone(x);
+            n2++;
+          }
           continue;
+        }
         if (x.cleanup === "failed" || x.written && (x.cleanup === "skipped" || x.cleanup === "completed" && cmd.cleanupMode === "remove")) {
           x.cleanup = "pending";
           if (cmd.cleanupMode)
@@ -5132,6 +5263,7 @@ async function driveRun(runId, opts) {
     canSpend: opts.canSpend,
     checkpoint: (r) => opts.store.kv.put(`runs/doc/${r.id}`, r),
     markAlertSearches: (ids, at) => markAlertSearches(opts.store.kv, ids, at),
+    routeInUse: (routeId, except) => opts.store.runsUsingRoute(routeId, except),
     lock: async (name, ttlMs) => {
       const holder = `${opts.engine}:${runId}:${now()}`;
       if (!await opts.store.acquireLease(name, holder, ttlMs, now()))

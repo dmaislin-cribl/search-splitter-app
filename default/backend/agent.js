@@ -573,6 +573,55 @@ var CriblApi = class {
     const files = await Promise.all(newer.map((c) => this.commitFilesOf(group, c.hash)));
     return [...new Set(files.flat())].sort();
   }
+  /**
+   * Commits only the given files in the group (effective config), when the user presses Commit and
+   * deploy on the run page after reviewing them. Leader-level commit with the group named in the
+   * body, as Cribl's own Terraform provider does (Cribl refuses `effective` without `group`).
+   * Returns the commit id, or undefined when there was nothing to commit.
+   */
+  async commitFiles(group, files, message) {
+    if (!files.length)
+      throw new Error("No files to commit.");
+    const body = JSON.stringify({ message, group, effective: true, files });
+    let res = await this.call("/version/commit", { method: "POST", headers: { "content-type": "application/json" }, body });
+    if (res.status === 404 || res.status === 405)
+      res = await this.call(this.gp(group, "/version/commit"), { method: "POST", headers: { "content-type": "application/json" }, body });
+    if (!res.ok)
+      return toError(res);
+    const c = (await res.json())?.items?.[0]?.commit;
+    return typeof c === "string" && c ? c : void 0;
+  }
+  /** Deploys a commit to a Stream Worker Group (POST; the older PATCH forms as a fallback). */
+  async deployGroup(group, version) {
+    const path = `/products/stream/groups/${encodeURIComponent(group)}/deploy`;
+    const init = { headers: { "content-type": "application/json" }, body: JSON.stringify({ version }) };
+    const res = await this.call(path, { method: "POST", ...init });
+    if (res.ok)
+      return;
+    if (res.status !== 404 && res.status !== 405)
+      return toError(res);
+    const old = await this.call(path, { method: "PATCH", ...init });
+    if (old.ok)
+      return;
+    if (old.status !== 404 && old.status !== 405)
+      return toError(old);
+    const legacy = await this.call(`/master/groups/${encodeURIComponent(group)}/deploy`, { method: "PATCH", ...init });
+    if (!legacy.ok)
+      return toError(legacy);
+  }
+  /**
+   * The uncommitted changes to one config file, against the last commit (GET /m/<group>/version/diff
+   * ?filename=, Cribl's `git diff HEAD -- file`), as lines starting with +, - or a space. Undefined
+   * when Cribl doesn't offer it.
+   */
+  async versionDiff(group, file) {
+    const res = await this.call(this.gp(group, `/version/diff?commit=HEAD&diffLineLimit=400&filename=${encodeURIComponent(file)}`));
+    if (res.status === 404 || res.status === 501)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    return diffLines((await res.json())?.items?.[0]?.diffJson);
+  }
   /** The files one commit changed in a group (GET /m/<group>/version/files?commit=<hash>). */
   async commitFilesOf(group, commit) {
     const res = await this.call(this.gp(group, `/version/files?commit=${encodeURIComponent(commit)}`));
@@ -978,6 +1027,24 @@ function newUuid() {
 }
 var CHANGED_LOG_WINDOW = 100;
 var MAX_CHANGED_COMMITS = 25;
+function diffLines(diffJson) {
+  if (typeof diffJson === "string")
+    return diffJson.split("\n");
+  if (!Array.isArray(diffJson))
+    return void 0;
+  const out = [];
+  for (const f of diffJson) {
+    for (const b of f?.blocks ?? []) {
+      if (b.header)
+        out.push(b.header);
+      for (const l of b.lines ?? []) {
+        const c = String(l.content ?? "");
+        out.push(/^[+\- ]/.test(c) ? c : `${l.type === "insert" ? "+" : l.type === "delete" ? "-" : " "}${c}`);
+      }
+    }
+  }
+  return out;
+}
 function sameCommit(a, b) {
   return !!a && !!b && (a.startsWith(b) || b.startsWith(a));
 }
@@ -1260,7 +1327,10 @@ function sendClause(target) {
     throw new Error(`Invalid Worker Group id: ${target.group}`);
   return `send${tee} group=${target.group}`;
 }
-var EVENT_TIME_DIVISOR = { s: 1, ms: 1e3, us: 1e6, ns: 1e9 };
+var EVENT_TIME_DIVISOR = { s: "1", ms: "1000", us: "1000000", ns: "1000000000" };
+function fieldRef(name) {
+  return `['${name}']`;
+}
 function validateEventTime(et) {
   if (!IDENTIFIER.test(et.field))
     return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
@@ -1274,8 +1344,8 @@ function eventTimeStage(et) {
   const err = validateEventTime(et);
   if (err)
     throw new Error(err);
-  const v = `todouble(${et.field})`;
-  const div = et.unit === "auto" ? `iff(${v} > 1e17, 1e9, iff(${v} > 1e14, 1e6, iff(${v} > 1e11, 1e3, 1)))` : String(EVENT_TIME_DIVISOR[et.unit]);
+  const v = `todouble(${fieldRef(et.field)})`;
+  const div = et.unit === "auto" ? `iff(${v} > 100000000000000000, 1000000000, iff(${v} > 100000000000000, 1000000, iff(${v} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit];
   const value = div === "1" ? v : `${v} / ${div}`;
   return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
 }
@@ -1429,7 +1499,7 @@ function partitionAdvice(ds) {
   if (ds.lakehouse)
     return { coarse: false, summary: "Lakehouse dataset: indexed by time.", securityLake: false, partitions: [] };
   if (/cribl_lake/i.test(kind) && !ds.path) {
-    return { coarse: false, summary: "Cribl Lake dataset: partitioned by hour.", securityLake: false, partitions: [] };
+    return { coarse: false, summary: "Cribl Lake dataset: partitioned by hour.", securityLake: false, criblLake: true, partitions: [] };
   }
   const layout = parsePartitionPath(ds.path);
   const securityLake = /^aws-security-data-lake-/i.test(ds.bucket ?? "") || /eventDay=/i.test(ds.path ?? "") || /security.?lake/i.test(kind);
@@ -1511,27 +1581,28 @@ function routedTargets(config) {
   return out;
 }
 function plannedSetups(runId, config) {
-  return routedTargets(config).filter((t2) => t2.send.routing?.mode === "route" && t2.send.group !== CUSTOM_URL_GROUP).map(({ key, send }) => {
-    const r = send.routing;
-    const group = send.group || "default";
-    const shared = !!r.reuse;
-    const marker = targetMarker(send, runId, key);
-    const id = shared ? `${ROUTE_PREFIX}${marker}` : `${ROUTE_PREFIX}${safe(runId)}_${safe(key)}`;
-    const outputs = shared ? [...r.outputs].sort() : [...r.outputs];
-    return {
-      key,
-      group,
-      marker,
-      routeId: id,
-      routerId: outputs.length > 1 ? id : void 0,
-      outputs,
-      ...shared ? { shared: true } : {},
-      ...r.pipeline && r.pipeline !== PASSTHRU ? { pipeline: r.pipeline } : {},
-      ...r.lakeOutputs?.length ? { lakeOutputs: r.lakeOutputs.map((l) => ({ ...l })) } : {},
-      state: "pending",
-      cleanup: "pending"
-    };
-  });
+  return routedTargets(config).filter((t2) => t2.send.routing?.mode === "route" && t2.send.group !== CUSTOM_URL_GROUP).map(({ key, send }) => setupFor(runId, key, send));
+}
+function setupFor(runId, key, send) {
+  const r = send.routing;
+  const group = send.group || "default";
+  const shared = !!r.reuse;
+  const marker = targetMarker(send, runId, key);
+  const id = shared ? `${ROUTE_PREFIX}${marker}` : `${ROUTE_PREFIX}${safe(runId)}_${safe(key)}`;
+  const outputs = shared ? [...r.outputs].sort() : [...r.outputs];
+  return {
+    key,
+    group,
+    marker,
+    routeId: id,
+    routerId: outputs.length > 1 ? id : void 0,
+    outputs,
+    ...shared ? { shared: true } : {},
+    ...r.pipeline && r.pipeline !== PASSTHRU ? { pipeline: r.pipeline } : {},
+    ...r.lakeOutputs?.length ? { lakeOutputs: r.lakeOutputs.map((l) => ({ ...l })) } : {},
+    state: "pending",
+    cleanup: "pending"
+  };
 }
 var pipelineOf = (s) => s.pipeline || PASSTHRU;
 function configFiles(group, opts) {
@@ -1592,7 +1663,7 @@ function describeStreamChanges(p) {
     ...p.createDatasets.map((d) => `Creates Lake dataset ${d.id} (${d.retentionDays} days retention) if it doesn't exist.`),
     ...p.lakeDestinations.map((d) => `Adds Cribl Lake Destination ${d.id}, writing to Lake dataset ${d.dataset}, if it isn't there yet.`),
     ...p.enableSource ? [`Turns on the Cribl HTTP Source ${CRIBL_HTTP_ID} if it is off.`] : [],
-    `Then the run is on hold: the app doesn't commit or deploy. In Stream, commit ${files} and deploy ${p.group}; the run starts sending by itself once ${p.group} runs that version.`,
+    `Then the run is on hold until ${files} in ${p.group} ${files.includes(",") ? "are" : "is"} committed and deployed: Review, commit and deploy on the run page (you see the diff first), or in Stream. The run starts sending by itself once ${p.group} runs that version.`,
     p.afterRun === "reused" ? "The Route stays after the run for later runs to the same Destinations." : p.afterRun === "removed" ? `When the run ends, the app removes what it added (the Route${p.router ? ", the Output Router" : ""}${p.lakeDestinations.length ? " and any Lake Destination it created that nothing else uses" : ""}); commit and deploy ${p.group} again to finish.` : p.afterRun === "disabled" ? `When the run ends, the app disables the Route; commit and deploy ${p.group} again to finish.` : "When the run ends, everything stays in Stream."
   ];
 }
@@ -2169,12 +2240,18 @@ function runIdFromDataset(datasetId) {
   return datasetId.startsWith(CACHE_DATASET_PREFIX) ? datasetId.slice(CACHE_DATASET_PREFIX.length) || void 0 : void 0;
 }
 function validateConfig(config, settings) {
-  const errors = [];
+  return validateSetup(config, settings).map((i) => i.message);
+}
+function validateSetup(config, settings) {
+  const out = [];
+  let step = 0;
+  const errors = { push: (...m) => void out.push(...m.map((message) => ({ step, message }))) };
   if (!config.name.trim())
     errors.push("Give the run a name.");
   for (const i of checkQuery(config.query, config.delivery))
     if (i.level === "error")
       errors.push(i.message);
+  step = 1;
   if (!(config.latest > config.earliest))
     errors.push("The end time must be after the start time.");
   if (!(config.chunkSeconds > 0))
@@ -2183,6 +2260,7 @@ function validateConfig(config, settings) {
   if (n2 > settings.maxChunks) {
     errors.push(`This would create ${n2.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
   }
+  step = 2;
   if (!(config.concurrency >= 1 && config.concurrency <= settings.maxConcurrency)) {
     errors.push(`Run between 1 and ${settings.maxConcurrency} parallel searches at a time.`);
   }
@@ -2191,6 +2269,7 @@ function validateConfig(config, settings) {
     if (e)
       errors.push(e);
   }
+  step = 3;
   if (config.eventTime) {
     const e = validateEventTime(config.eventTime);
     if (e)
@@ -2203,6 +2282,7 @@ function validateConfig(config, settings) {
     if (config.extraFields.some((f) => f.name === config.tags.field))
       errors.push(`"${config.tags.field}" is both an extra field and the tags field. Use one or the other.`);
   }
+  step = 4;
   if (config.alert?.send) {
     const e = validateSendTarget({ ...config.alert.send, tee: false });
     if (e)
@@ -2210,9 +2290,11 @@ function validateConfig(config, settings) {
   }
   for (const e of validateNotify(config.alert?.notify))
     errors.push(`Alert: ${e}`);
+  step = 2;
   if (config.maxResults !== void 0 && !(Number.isInteger(config.maxResults) && config.maxResults >= 1 && config.maxResults <= 1e7)) {
     errors.push("The results limit must be a whole number from 1 to 10,000,000.");
   }
+  step = 3;
   if (config.delivery === "export") {
     if (!config.export)
       errors.push("Choose the dataset to export to.");
@@ -2241,7 +2323,7 @@ function validateConfig(config, settings) {
     else if (!config.lake.exportClause.includes("{dataset}"))
       errors.push("The export operator in Settings must contain {dataset}.");
   }
-  return errors;
+  return out;
 }
 function datasetSuffix(atMs) {
   return `_${new Date(atMs).toISOString().slice(0, 13).replace(/[-T]/g, "")}`;
@@ -2596,6 +2678,17 @@ var RunStore = class {
   async activeRunIds(engine) {
     const prefix = `active/${engine}/`;
     return (await this.kv.keys(prefix)).map((k) => k.slice(prefix.length)).filter(Boolean);
+  }
+  /** Names of active runs (either engine) other than `exceptRunId` whose Stream setup uses this Route. */
+  async runsUsingRoute(routeId, exceptRunId) {
+    const ids = [.../* @__PURE__ */ new Set([...await this.activeRunIds("browser"), ...await this.activeRunIds("backend")])].filter((id) => id !== exceptRunId);
+    const names = [];
+    for (const id of ids) {
+      const r = await this.getRun(id);
+      if (r && needsEngine(r) && (r.streamSetup ?? []).some((s) => s.routeId === routeId))
+        names.push(r.config.name);
+    }
+    return names;
   }
   async summaries() {
     const keys = await this.kv.keys("runs/sum/");
@@ -3331,8 +3424,16 @@ async function applyCommand(input, cmd, deps2) {
         break;
       let n2 = 0;
       for (const x of run.streamSetup ?? []) {
-        if (x.shared)
+        if (x.shared) {
+          if (cmd.cleanupMode && x.state === "ready" && (x.cleanup === "skipped" || x.cleanup === "failed")) {
+            x.cleanup = "pending";
+            x.cleanupMode = cmd.cleanupMode;
+            delete x.error;
+            routingRetryDone(x);
+            n2++;
+          }
           continue;
+        }
         if (x.cleanup === "failed" || x.written && (x.cleanup === "skipped" || x.cleanup === "completed" && cmd.cleanupMode === "remove")) {
           x.cleanup = "pending";
           if (cmd.cleanupMode)
@@ -4128,7 +4229,7 @@ function configFromSpec(spec, settings, opts) {
       kind: exportKind,
       datasetId: (spec.dataset ?? "").trim(),
       lakeId: exportKind === "lake" ? settings.lakeId : void 0,
-      create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0, format: spec.lakeFormat, partitions: spec.lakePartitions?.length ? spec.lakePartitions : void 0 } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
+      create: spec.createDataset ? exportKind === "lake" ? { retentionDays: retention, searchVersion: lakeVersion, suffix: suffix || void 0, format: spec.lakeFormat ?? "parquet" } : { retentionDays: retention, engineId: (spec.engine ?? "").trim(), newEngine: spec.newEngineSize ? { tierSize: spec.newEngineSize } : void 0, suffix: suffix || void 0 } : void 0,
       tag: true,
       tee
     } : void 0,
@@ -4240,7 +4341,7 @@ var SPEC_SCHEMA = {
     tee: { type: "boolean", description: "Keep results in Search history too (direct, lake, exports). Default true." },
     sendGroup: { type: "string", description: "direct/lake: Worker Group id (list_worker_groups)." },
     sendUrl: { type: "string", description: "direct/lake: URL of a Cribl HTTP Source instead, e.g. https://10.0.0.5:10200. Not Splunk HEC. Needs the Search Admin role." },
-    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The app never commits or deploys: the run holds until the user commits and deploys the group in Stream, then starts by itself. When the run ends the app takes out what it added, and the user commits and deploys again to finish. Leave out to let Stream's own Routes decide." },
+    routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The engine never commits or deploys on its own: the run holds until the user commits and deploys the group (Review, commit and deploy on the run page, which shows the diff and commits only the app's files, or in Stream), then starts by itself. When the run ends the app takes out what it added, and that needs another commit and deploy. Leave out to let Stream's own Routes decide." },
     routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
     enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
     routeReuse: { type: "boolean", description: "routeTo: true (the default) uses one reusable Route per Worker Group, Destination set and Pipeline, kept between runs, so later runs start without another commit and deploy (routeCleanup does not apply). false: a Route just for this run, removed after it (two commits and deploys)." },
@@ -4258,7 +4359,7 @@ var SPEC_SCHEMA = {
           kind: { type: "string", enum: ["stream", "lake", "search"] },
           group: { type: "string", description: "stream: Worker Group id." },
           url: { type: "string", description: "stream: URL of a Cribl HTTP Source instead." },
-          routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The app never commits or deploys: the run holds until the user commits and deploys the group in Stream, then starts by itself. When the run ends the app takes out what it added, and the user commits and deploys again to finish. Leave out to let Stream's own Routes decide." },
+          routeTo: { type: "array", items: { type: "string" }, maxItems: 10, description: "Route the events to these Stream Destinations (ids from list_stream_destinations): the run adds ONE passthru Route at the top of the group's Routing table that matches only its events (sc_route), to the Destination or, with several, through one Output Router. The engine never commits or deploys on its own: the run holds until the user commits and deploys the group (Review, commit and deploy on the run page, which shows the diff and commits only the app's files, or in Stream), then starts by itself. When the run ends the app takes out what it added, and that needs another commit and deploy. Leave out to let Stream's own Routes decide." },
           routeCleanup: { type: "string", enum: ["remove", "disable", "keep"], description: "routeTo: what happens to the Route when the run ends. Default remove." },
           enableSource: { type: "boolean", description: "routeTo: turn the group's Cribl HTTP Source in_cribl_http on if it is off (only with the user's agreement)." },
           routeReuse: { type: "boolean", description: "routeTo: true (the default) uses one reusable Route per Worker Group, Destination set and Pipeline, kept between runs, so later runs start without another commit and deploy (routeCleanup does not apply). false: a Route just for this run, removed after it (two commits and deploys)." },
@@ -4282,8 +4383,7 @@ var SPEC_SCHEMA = {
     newEngineSize: { type: "string", description: "Create that engine at this size (3xsmall \u2026 2xlarge)." },
     lakeVersion: { type: "string", enum: ["v1", "v2"] },
     datasetSuffix: { type: "boolean", description: "Add _YYYYmmddHH to a new dataset name. Default true." },
-    lakeFormat: { type: "string", enum: ["parquet", "json"], description: "export-lake + createDataset: storage format of the new Lake dataset. Parquet searches faster. Omit = Cribl default (JSON)." },
-    lakePartitions: { type: "array", maxItems: 3, items: { type: "string" }, description: "export-lake + createDataset: up to 3 Lake Partitions, low-cardinality fields, broad first. Time partitions to the hour are automatic." },
+    lakeFormat: { type: "string", enum: ["parquet", "json"], description: "export-lake + createDataset: storage format of the new Lake dataset. Parquet searches faster and is the default, as in New run." },
     eventTimeField: { type: "string", description: "Set each event's _time from this epoch field before it is written, so a day-partitioned source (list_datasets says repartition) lands under each event's own hour. Amazon Security Lake: time." },
     eventTimeUnit: { type: "string", enum: ["auto", "s", "ms", "us", "ns"], description: "Unit of eventTimeField. Default auto. Amazon Security Lake: ms." },
     deleteCacheAfterSend: { type: "boolean" },
@@ -4856,7 +4956,7 @@ var AGENT_TOOLS = [
       const ds = await ctx.api.searchDatasets();
       return ok(ds.map((d) => {
         const p = partitionAdvice(d);
-        return { id: d.id, type: d.type, provider: d.provider, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet${p.partitions.length ? `, Lake Partitions ${p.partitions.join(", ")}` : ""}) and 1-day chunks.` } : {} };
+        return { id: d.id, type: d.type, provider: d.provider, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
       }));
     }
   },
