@@ -42,6 +42,119 @@ function assertAppId(id, what, action = "change") {
     throw new Error(`Refusing to ${action} ${what} ${String(id)}: the app only ${action}s its own (${APP_PREFIX}*).`);
 }
 
+// shared/splunk.ts
+var SPLUNK_PARAMS = { spl: "query", start: "startTime", end: "endTime", sid: "sid", offset: "offset", count: "count" };
+var SPLUNK_PAGE_DEFAULT = 1e4;
+var SPLUNK_PAGE_MAX = 5e4;
+var SPLUNK_INTERNAL_FIELDS = ["_bkt", "_cd", "_si", "_serial", "_indextime", "_sourcetype", "_subsecond", "_eventtype_color", "splunk_server", "splunk_server_group", "punct", "linecount", "timestartpos", "timeendpos", "date_hour", "date_mday", "date_minute", "date_month", "date_second", "date_wday", "date_year", "date_zone"];
+var SPLUNK_TIME_FIELD = "_splunk_time";
+var params = (s) => ({ ...SPLUNK_PARAMS, ...s.params });
+function pageSize(s, rowCap) {
+  const p = Math.min(SPLUNK_PAGE_MAX, Math.max(1, Math.floor(s.pageSize ?? SPLUNK_PAGE_DEFAULT)));
+  return rowCap && rowCap > 0 ? Math.min(p, rowCap) : p;
+}
+function splForSearch(spl) {
+  let s = spl.trim().replace(/^\|\s*/, "| ");
+  if (!/^(search\b|\|)/i.test(s))
+    s = `search ${s}`;
+  if (new RegExp(`\\b${SPLUNK_TIME_FIELD}\\b`).test(s))
+    return s;
+  return `${s} | eval ${SPLUNK_TIME_FIELD}=_time`;
+}
+function splForCount(spl) {
+  let s = spl.trim();
+  if (!/^(search\b|\|)/i.test(s))
+    s = `search ${s}`;
+  return `${s} | stats count`;
+}
+function encodeSpl(spl) {
+  return spl.replace(/%/g, "%25").replace(/&/g, "%26").replace(/\+/g, "%2B").replace(/'/g, "%27");
+}
+var arg = (name, value) => `${name}='${value.replace(/'/g, "%27")}'`;
+var ds = (id) => `dataset=${JSON.stringify(id)}`;
+function cleanupStage() {
+  return ` | extend _time=coalesce(todouble(${SPLUNK_TIME_FIELD}), _time) | project-away ${[SPLUNK_TIME_FIELD, ...SPLUNK_INTERNAL_FIELDS].join(", ")}`;
+}
+function jobQuery(s) {
+  const p = params(s);
+  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'`;
+}
+function statusQuery(s, sid) {
+  return `${ds(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
+}
+function pageQuery(s, sid, offset, size) {
+  const p = params(s);
+  return `${ds(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
+}
+function pageRowCap(config) {
+  const d = config.delivery;
+  const applies = d === "search" || d === "direct" || d === "export" && config.export?.kind === "search" && !!config.export.tee;
+  return applies && config.rowLimit > 0 ? config.rowLimit : void 0;
+}
+function runPageSize(config) {
+  return pageSize(config.splunk ?? {}, pageRowCap(config));
+}
+function pagedSourceQuery(config, c) {
+  const s = config.splunk;
+  const st = c.splunk;
+  if (st?.phase === "job" || !st)
+    return jobQuery(s);
+  if (!st.sid)
+    throw new Error("A Splunk page needs the search job id (sid) first.");
+  if (st.phase === "wait")
+    return statusQuery(s, st.sid);
+  return pageQuery(s, st.sid, st.offset ?? 0, runPageSize(config));
+}
+function isSplunkControl(config, c) {
+  return config.splunk?.mode === "paged" && (!c.splunk || c.splunk.phase !== "page");
+}
+function splunkCountQuery(s) {
+  const p = params(s);
+  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForCount(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}' | summarize n=sum(tolong(count))`;
+}
+function readSid(rows) {
+  for (const r of rows) {
+    const v = r.sid ?? r.entry?.[0]?.name ?? r.name;
+    if (typeof v === "string" && v.trim())
+      return v.trim();
+  }
+  return void 0;
+}
+function readStatus(rows) {
+  for (const r0 of rows) {
+    const entry = Array.isArray(r0.entry) ? r0.entry[0] : r0;
+    const c = entry?.content ?? entry ?? {};
+    const get = (k) => c[k] ?? r0[`content.${k}`] ?? r0[k];
+    const state = String(get("dispatchState") ?? "").toUpperCase();
+    const isDone = get("isDone");
+    if (isDone === void 0 && !state)
+      continue;
+    const num = (v) => v === void 0 || v === null || v === "" ? void 0 : Number.isFinite(Number(v)) ? Number(v) : void 0;
+    const failed = state === "FAILED" || isTrue(get("isFailed")) ? String(get("messages")?.map((m) => m.text ?? "").filter(Boolean).join(" ") || "Splunk reports the search job failed.") : void 0;
+    return { done: isTrue(isDone) || state === "DONE" || !!failed, ...failed ? { failed } : {}, resultCount: num(get("resultCount")), eventCount: num(get("eventCount")) };
+  }
+  return void 0;
+}
+var isTrue = (v) => v === true || v === 1 || v === "1" || String(v).toLowerCase() === "true";
+function splunkProblems(s, opts = {}) {
+  const out = [];
+  if (!s.spl.trim())
+    out.push("Migrate from Splunk: enter the SPL (for example index=fw sourcetype=pan:traffic).");
+  if (/\b(earliest|latest)\s*=/i.test(s.spl))
+    out.push("Migrate from Splunk: take earliest= and latest= out of the SPL. Each chunk passes its own window.");
+  if (!s.dataset)
+    out.push(s.mode === "paged" ? "Migrate from Splunk: choose the dataset that creates the search job." : "Migrate from Splunk: choose the Splunk dataset.");
+  if (s.mode === "paged") {
+    if (!s.resultsDataset)
+      out.push("Migrate from Splunk: choose the dataset that reads the job's results.");
+    if (opts.verifyCounts && !s.statusDataset)
+      out.push("Migrate from Splunk: Verify counts needs the status dataset (it reads Splunk's resultCount).");
+    if (s.pageSize !== void 0 && (s.pageSize < 1 || s.pageSize > SPLUNK_PAGE_MAX))
+      out.push(`Migrate from Splunk: page size must be 1 to ${SPLUNK_PAGE_MAX.toLocaleString("en-US")}.`);
+  }
+  return out;
+}
+
 // shared/historySource.ts
 var HISTORY_MAX_JOBS = 5e3;
 var cleanId = (id) => id.replace(/["\\\s]/g, "");
@@ -55,6 +168,8 @@ function historyQuery(jobId) {
   return `dataset="$vt_results" jobId="${cleanId(jobId)}"`;
 }
 function chunkSourceQuery(config, chunk) {
+  if (config.splunk?.mode === "paged" && chunk?.splunk?.phase === "page")
+    return pagedSourceQuery(config, chunk);
   if (!isHistoryRun(config))
     return config.query;
   if (!chunk?.sourceJobId)
@@ -438,6 +553,8 @@ function resultsLimitPrefix(maxResults) {
   return `set max_results_per_search=${maxResults}; `;
 }
 function chunkQuery(config, runId, cacheTag, chunk) {
+  if (chunk && isSplunkControl(config, chunk))
+    return pagedSourceQuery(config, chunk);
   return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag, chunk);
 }
 function chunkStages(config, runId, cacheTag, chunk) {
@@ -705,8 +822,23 @@ function resultsHeader(text) {
   }
 }
 var ms = (v) => typeof v === "number" && v > 0 ? v : void 0;
+function jobError(item) {
+  const info = item?.completionInfo;
+  if (info !== void 0 && info !== null && info !== "")
+    return typeof info === "string" ? info : JSON.stringify(info);
+  const errs = item?.errorStateConfig?.errors;
+  const msgs = Array.isArray(errs) ? errs.map((e) => typeof e?.message === "string" ? e.message.replace(/^Error running search:\s*/, "") : "").filter(Boolean) : [];
+  if (!msgs.length)
+    return void 0;
+  return [...new Set(msgs)].map((m) => {
+    const unset = m.match(/must be set to exact values by Provider\s+(\S+):\s*(.+)$/);
+    if (!unset)
+      return m;
+    const names = unset[2].split(/\s*,\s*/).filter(Boolean);
+    return `${m}. The query must set ${names.join(" and ")} for provider ${unset[1]}, for example ${names.map((n3) => `${n3}='\u2026'`).join(" ")}.`;
+  }).join(" ");
+}
 function toJobInfo(item) {
-  const info = item.completionInfo;
   return {
     id: String(item.id ?? ""),
     query: String(item.query ?? ""),
@@ -720,7 +852,7 @@ function toJobInfo(item) {
     created: ms(item.timeCreated),
     started: ms(item.timeStarted),
     completed: ms(item.timeCompleted),
-    completionInfo: info === void 0 || info === null ? void 0 : typeof info === "string" ? info : JSON.stringify(info),
+    completionInfo: jobError(item),
     raw: item
   };
 }
@@ -768,10 +900,8 @@ var CriblApi = class {
       const res = await this.call(this.job(id));
       if (!res.ok)
         return void 0;
-      const info = (await res.json())?.items?.[0]?.completionInfo;
-      if (!info)
-        return void 0;
-      return typeof info === "string" ? info : JSON.stringify(info).slice(0, 400);
+      const info = jobError((await res.json())?.items?.[0]);
+      return info?.slice(0, 400);
     } catch {
       return void 0;
     }
@@ -2441,6 +2571,7 @@ function resetChunk(c) {
     "droppedCount",
     "maybeTruncated",
     "sourceCapped",
+    "splunk",
     "countIsMinimum",
     "error",
     "startedAt",
@@ -2464,6 +2595,12 @@ function failAttempt(run, c, now, reason, retryable = true) {
   delete c.jobId;
   delete c.pollErrors;
   if (retryable && c.attempts < maxAttempts) {
+    if (c.splunk) {
+      if (c.splunk.phase === "page" && (c.splunk.pages ?? 0) > 0 && !retrySafe(run))
+        c.splunk.retry = true;
+      else
+        delete c.splunk;
+    }
     c.status = "pending";
     c.notBefore = now + backoffMs(c.attempts, 2e3, 6e4);
     c.error = clip(`Attempt ${c.attempts} failed: ${reason} Retrying.`);
@@ -2563,7 +2700,7 @@ async function pollChunks(run, deps) {
     if (c.status === "launching" && !c.jobId) {
       if ((c.launchedAt ?? 0) + LAUNCH_GRACE_MS > now)
         continue;
-      if (writesAsItRuns(run.config.delivery)) {
+      if (writesAsItRuns(run.config.delivery) && !(c.splunk && c.splunk.phase !== "page")) {
         c.status = "failed";
         c.completedAt = now;
         c.error = `The engine stopped while launching this chunk, so it may or may not have run and ${run.config.delivery === "export" ? "written events to the dataset" : "sent events"}. Check the destination, then use Retry if needed.`;
@@ -2632,6 +2769,10 @@ async function pollChunks(run, deps) {
         permissionFailure(run, c, now, hint);
       } else if (isQueueFull(reason)) {
         delete c.jobId;
+        if (c.splunk && c.splunk.phase !== "job") {
+          c.attempts += 1;
+          c.tries = (c.tries ?? 0) + 1;
+        }
         throttle(run, c, now, run.chunks.filter((x) => x.status === "running" || x.status === "launching").length, reason);
       } else if (status === "canceled") {
         failAttempt(run, c, now, reason, false);
@@ -2684,6 +2825,14 @@ async function handleStall(run, c, now, deps) {
 async function completeChunk(run, c, deps) {
   const now = deps.now();
   const { delivery, rowLimit } = run.config;
+  const paged = run.config.splunk?.mode === "paged";
+  if (paged && c.splunk && c.splunk.phase !== "page") {
+    await splunkControlDone(run, c, deps);
+    return;
+  }
+  if (paged && c.splunk)
+    for (const k of PAGE_FIELDS)
+      delete c[k];
   if (delivery === "direct") {
     const m = await deps.api.sendMetrics(c.jobId);
     if (m?.bytesIn !== void 0)
@@ -2723,9 +2872,12 @@ async function completeChunk(run, c, deps) {
     else
       delete c.eventsScanned;
   }
-  const atLimit = rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= rowLimit;
+  if (paged && c.splunk && splunkPageDone(run, c, now))
+    return;
+  const shortOfSplunk = paged && c.maybeTruncated === true;
+  const atLimit = !paged && rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= rowLimit;
   const bySource = sourceCapped(run.config, c.eventCount ?? c.sentCount);
-  c.maybeTruncated = atLimit && rowLimitApplies(run.config) || bySource;
+  c.maybeTruncated = atLimit && rowLimitApplies(run.config) || bySource || shortOfSplunk;
   if (bySource)
     c.sourceCapped = true;
   else
@@ -2751,6 +2903,112 @@ async function completeChunk(run, c, deps) {
   if (c.countIsMinimum) {
     log(run, now, "info", `The search job kept only the first ${c.eventCount?.toLocaleString()} results (tee=true), so at least that many events were exported. The export itself wrote every event${run.config.export?.tag ? "; the exact count follows when the run finishes" : ""}.`, c.id);
   }
+}
+var PAGE_FIELDS = ["eventCount", "sentCount", "droppedCount", "writtenCount", "bytesRead", "eventsScanned"];
+async function splunkControlDone(run, c, deps) {
+  const now = deps.now();
+  const st = c.splunk;
+  const s = run.config.splunk;
+  let rows = [];
+  try {
+    rows = (await deps.api.results(c.jobId, 5)).rows;
+  } catch (e) {
+    failAttempt(run, c, now, `Could not read the Splunk ${st.phase === "job" ? "search job id" : "job status"}: ${errMessage(e)}`, true);
+    return;
+  }
+  const next = (phase, notBefore) => {
+    st.phase = phase;
+    c.status = "pending";
+    c.jobStatus = phase === "wait" ? "waiting for Splunk" : "reading pages";
+    delete c.jobId;
+    if (notBefore)
+      c.notBefore = notBefore;
+    else
+      delete c.notBefore;
+  };
+  if (st.phase === "job") {
+    const sid = readSid(rows);
+    if (!sid) {
+      failAttempt(run, c, now, `Splunk didn't return a search job id (sid). Check that ${s.dataset} creates a job (POST /services/search/jobs with output_mode=json and no data field).`, true);
+      return;
+    }
+    Object.assign(st, { sid, offset: 0, pages: 0, total: {}, jobs: [], since: now });
+    log(run, now, "info", `Splunk search job ${sid} started.`, c.id);
+    next(s.statusDataset ? "wait" : "page");
+    return;
+  }
+  const status = readStatus(rows);
+  if (!status) {
+    failAttempt(run, c, now, `Could not read the Splunk job's status from ${s.statusDataset}. It should return the job's entry (isDone, resultCount): GET /services/search/v2/jobs/\${sid}?output_mode=json with data field entry.`, true);
+    return;
+  }
+  if (status.failed) {
+    failAttempt(run, c, now, `Splunk: ${status.failed}`, true);
+    return;
+  }
+  if (!status.done) {
+    if (now - (st.since ?? now) > run.config.jobTimeoutMinutes * 6e4) {
+      failAttempt(run, c, now, `Splunk's search job ${st.sid} didn't finish within ${run.config.jobTimeoutMinutes} minutes.`, true);
+      return;
+    }
+    next("wait", now + SPLUNK_WAIT_MS);
+    return;
+  }
+  if (status.resultCount !== void 0)
+    st.expected = status.resultCount;
+  log(run, now, "info", `Splunk finished the search${st.expected !== void 0 ? `: ${st.expected.toLocaleString()} events` : ""}; reading them ${runPageSize(run.config).toLocaleString()} at a time.`, c.id);
+  next("page");
+}
+var SPLUNK_WAIT_MS = 1e4;
+function splunkPageDone(run, c, now) {
+  const st = c.splunk;
+  const t = st.total ??= {};
+  const page = { events: c.eventCount, sent: c.sentCount, dropped: c.droppedCount, written: c.writtenCount, bytes: c.bytesRead, scanned: c.eventsScanned };
+  for (const [k, v] of Object.entries(page))
+    if (v !== void 0)
+      t[k] = (t[k] ?? 0) + v;
+  st.pages = (st.pages ?? 0) + 1;
+  st.jobs = [...st.jobs ?? [], c.jobId].slice(-50);
+  const d = run.config.delivery;
+  const got = d === "lake" ? page.written : d === "direct" ? page.sent === void 0 ? void 0 : page.sent + (page.dropped ?? 0) : page.events;
+  const size = runPageSize(run.config);
+  const offset = st.offset ?? 0;
+  c.eventCount = t.events;
+  c.sentCount = t.sent;
+  c.droppedCount = t.dropped;
+  c.writtenCount = t.written;
+  c.bytesRead = t.bytes;
+  c.eventsScanned = t.scanned;
+  for (const k of PAGE_FIELDS)
+    if (c[k] === void 0)
+      delete c[k];
+  let more;
+  if (st.expected !== void 0)
+    more = offset + size < st.expected;
+  else if (got === void 0) {
+    failAttempt(run, c, now, "Could not tell how many events the Splunk page had, so the next page is unknown.", retrySafe(run));
+    return true;
+  } else
+    more = got >= size;
+  if (more) {
+    st.offset = offset + size;
+    c.status = "pending";
+    c.jobStatus = "reading pages";
+    delete c.jobId;
+    if (st.pages % 10 === 0)
+      log(run, now, "info", `Read ${st.pages} pages from Splunk (${st.offset.toLocaleString()} events so far).`, c.id);
+    return true;
+  }
+  const delivered = d === "lake" ? t.written : d === "direct" ? t.sent : t.events;
+  if (st.expected !== void 0) {
+    c.check = { ...c.check, source: st.expected };
+    if (delivered !== void 0 && delivered < st.expected) {
+      c.maybeTruncated = true;
+      log(run, now, "warn", `Splunk found ${st.expected.toLocaleString()} events; ${delivered.toLocaleString()} came through its ${st.pages} pages.`, c.id);
+    }
+  }
+  log(run, now, "info", `Read all ${st.pages} ${st.pages === 1 ? "page" : "pages"} of Splunk job ${st.sid}${delivered !== void 0 ? ` (${delivered.toLocaleString()} events)` : ""}.`, c.id);
+  return false;
 }
 function trySplit(run, c, now, why = "rows") {
   const halves = splitChunk(c, run.config.minChunkSeconds);
@@ -2842,25 +3100,41 @@ async function launchChunks(run, deps) {
   }
   if (!batch.length)
     return;
+  const paged = run.config.splunk?.mode === "paged";
+  const continuing = /* @__PURE__ */ new Set();
   for (const c of batch) {
-    c.attempts += 1;
-    c.tries = Math.max((c.tries ?? 0) + 1, c.attempts);
+    if (paged && c.splunk && !c.splunk.retry)
+      continuing.add(c);
+    else {
+      c.attempts += 1;
+      c.tries = Math.max((c.tries ?? 0) + 1, c.attempts);
+      if (run.config.delivery === "lake" || run.config.delivery === "export" && run.config.export?.tag)
+        c.cacheTag = newCacheTag(run.id, c.id, c.tries);
+      if (paged) {
+        if (c.splunk)
+          delete c.splunk.retry;
+        else
+          c.splunk = { phase: "job" };
+      }
+    }
     c.status = "launching";
     c.launchedAt = now0;
     delete c.jobId;
     delete c.error;
-    if (run.config.delivery === "lake" || run.config.delivery === "export" && run.config.export?.tag)
-      c.cacheTag = newCacheTag(run.id, c.id, c.tries);
   }
   const unpick = (c, notBefore) => {
     if (c.status !== "launching" || c.jobId)
       return;
-    c.attempts -= 1;
-    if (c.tries)
-      c.tries -= 1;
+    if (!continuing.has(c)) {
+      c.attempts -= 1;
+      if (c.tries)
+        c.tries -= 1;
+      delete c.cacheTag;
+      if (c.splunk?.phase === "job")
+        delete c.splunk;
+    }
     c.status = "pending";
     delete c.launchedAt;
-    delete c.cacheTag;
     if (notBefore)
       c.notBefore = notBefore;
   };
@@ -2894,6 +3168,10 @@ async function launchChunks(run, deps) {
     } catch (e) {
       if (e instanceof ApiError && (e.status === 429 || e.status === 503)) {
         giveBack(i + 1);
+        if (continuing.has(c)) {
+          c.attempts += 1;
+          c.tries = (c.tries ?? 0) + 1;
+        }
         throttle(run, c, now, inFlight, void 0, e.retryAfterMs);
         return;
       }
@@ -3257,6 +3535,14 @@ function notifyHint(e) {
 function sourceCountQuery(query) {
   return `${trimTrailingPipe(query)} | summarize n=count()`;
 }
+function chunkCountQuery(config, c) {
+  if (config.splunk) {
+    if (config.splunk.mode === "paged")
+      throw new Error("Counting a Splunk job + pages run needs its status dataset, which reports Splunk's own count.");
+    return splunkCountQuery(config.splunk);
+  }
+  return sourceCountQuery(chunkSourceQuery(config, c));
+}
 var CHECK_TRIES = 3;
 function deliveredCount(run, c) {
   const d = run.config.delivery;
@@ -3582,8 +3868,8 @@ var DEST_KIND_LABEL = {
   search: "Lakehouse dataset"
 };
 function routedText(outputs, plans = []) {
-  const ds = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
-  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds(o)}` : o).join(", ");
+  const ds2 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
+  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds2(o)}` : o).join(", ");
 }
 function describeDestination(d) {
   if (d.kind === "stream") {
@@ -3766,10 +4052,17 @@ function validateSetup(config, settings) {
   const errors = { push: (...m) => void out.push(...m.map((message) => ({ step, message }))) };
   if (!config.name.trim())
     errors.push("Give the run a name.");
-  for (const i of checkQuery(config.query, config.delivery))
-    if (i.level === "error")
-      errors.push(i.message);
+  if (!(config.splunk && !config.query.trim())) {
+    for (const i of checkQuery(config.query, config.delivery))
+      if (i.level === "error")
+        errors.push(i.message);
+  }
   errors.push(...validateHistory(config));
+  if (config.splunk) {
+    errors.push(...splunkProblems(config.splunk, { verifyCounts: config.verifyCounts }));
+    if (config.splunk.mode === "paged" && config.lateRecountMinutes)
+      errors.push("Migrate from Splunk: Recount for late data works with oneshot runs only (a job + pages run counts with each chunk's Splunk job).");
+  }
   step = 1;
   if (!(config.latest > config.earliest))
     errors.push("The end time must be after the start time.");
@@ -4624,7 +4917,7 @@ async function runLateRecount(run, deps) {
     const k = c.late ??= {};
     k.tries = (k.tries ?? 0) + 1;
     try {
-      k.jobId = await deps.api.createJob(sourceCountQuery(chunkSourceQuery(run.config, c)), c.earliest, c.latest);
+      k.jobId = await deps.api.createJob(chunkCountQuery(run.config, c), c.earliest, c.latest);
       inFlight++;
     } catch (e) {
       k.error = errMessage(e);
@@ -5265,7 +5558,7 @@ async function checkCounts(run, deps) {
     const k = c.check ??= {};
     k.tries = (k.tries ?? 0) + 1;
     try {
-      k.jobId = await deps.api.createJob(sourceCountQuery(chunkSourceQuery(run.config, c)), c.earliest, c.latest);
+      k.jobId = await deps.api.createJob(chunkCountQuery(run.config, c), c.earliest, c.latest);
       inFlight++;
     } catch (e) {
       k.error = errMessage(e);

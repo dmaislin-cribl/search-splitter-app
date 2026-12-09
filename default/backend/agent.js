@@ -44,6 +44,99 @@ function assertAppId(id, what, action = "change") {
     throw new Error(`Refusing to ${action} ${what} ${String(id)}: the app only ${action}s its own (${APP_PREFIX}*).`);
 }
 
+// shared/splunk.ts
+var SPLUNK_PARAMS = { spl: "query", start: "startTime", end: "endTime", sid: "sid", offset: "offset", count: "count" };
+var SPLUNK_PAGE_DEFAULT = 1e4;
+var SPLUNK_PAGE_MAX = 5e4;
+var SPLUNK_ONESHOT_LIMIT = 5e4;
+var SPLUNK_INTERNAL_FIELDS = ["_bkt", "_cd", "_si", "_serial", "_indextime", "_sourcetype", "_subsecond", "_eventtype_color", "splunk_server", "splunk_server_group", "punct", "linecount", "timestartpos", "timeendpos", "date_hour", "date_mday", "date_minute", "date_month", "date_second", "date_wday", "date_year", "date_zone"];
+var SPLUNK_TIME_FIELD = "_splunk_time";
+var params = (s) => ({ ...SPLUNK_PARAMS, ...s.params });
+function pageSize(s, rowCap) {
+  const p = Math.min(SPLUNK_PAGE_MAX, Math.max(1, Math.floor(s.pageSize ?? SPLUNK_PAGE_DEFAULT)));
+  return rowCap && rowCap > 0 ? Math.min(p, rowCap) : p;
+}
+function splForSearch(spl) {
+  let s = spl.trim().replace(/^\|\s*/, "| ");
+  if (!/^(search\b|\|)/i.test(s))
+    s = `search ${s}`;
+  if (new RegExp(`\\b${SPLUNK_TIME_FIELD}\\b`).test(s))
+    return s;
+  return `${s} | eval ${SPLUNK_TIME_FIELD}=_time`;
+}
+function encodeSpl(spl) {
+  return spl.replace(/%/g, "%25").replace(/&/g, "%26").replace(/\+/g, "%2B").replace(/'/g, "%27");
+}
+var arg = (name, value) => `${name}='${value.replace(/'/g, "%27")}'`;
+var ds = (id) => `dataset=${JSON.stringify(id)}`;
+function cleanupStage() {
+  return ` | extend _time=coalesce(todouble(${SPLUNK_TIME_FIELD}), _time) | project-away ${[SPLUNK_TIME_FIELD, ...SPLUNK_INTERNAL_FIELDS].join(", ")}`;
+}
+function oneshotQuery(s) {
+  const p = params(s);
+  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'${cleanupStage()}`;
+}
+function pagedQuery(s) {
+  return `${ds(s.resultsDataset ?? "")}${cleanupStage()}`;
+}
+function splunkRunQuery(s) {
+  return s.mode === "paged" ? pagedQuery(s) : oneshotQuery(s);
+}
+function jobQuery(s) {
+  const p = params(s);
+  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'`;
+}
+function statusQuery(s, sid) {
+  return `${ds(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
+}
+function pageQuery(s, sid, offset, size) {
+  const p = params(s);
+  return `${ds(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
+}
+function pageRowCap(config) {
+  const d = config.delivery;
+  const applies = d === "search" || d === "direct" || d === "export" && config.export?.kind === "search" && !!config.export.tee;
+  return applies && config.rowLimit > 0 ? config.rowLimit : void 0;
+}
+function runPageSize(config) {
+  return pageSize(config.splunk ?? {}, pageRowCap(config));
+}
+function pagedSourceQuery(config, c) {
+  const s = config.splunk;
+  const st = c.splunk;
+  if (st?.phase === "job" || !st)
+    return jobQuery(s);
+  if (!st.sid)
+    throw new Error("A Splunk page needs the search job id (sid) first.");
+  if (st.phase === "wait")
+    return statusQuery(s, st.sid);
+  return pageQuery(s, st.sid, st.offset ?? 0, runPageSize(config));
+}
+function isSplunkControl(config, c) {
+  return config.splunk?.mode === "paged" && (!c.splunk || c.splunk.phase !== "page");
+}
+function isSplunkUrl(url) {
+  return !!url && /\/services\/search\/(v2\/)?jobs\b/i.test(url);
+}
+function splunkProblems(s, opts = {}) {
+  const out = [];
+  if (!s.spl.trim())
+    out.push("Migrate from Splunk: enter the SPL (for example index=fw sourcetype=pan:traffic).");
+  if (/\b(earliest|latest)\s*=/i.test(s.spl))
+    out.push("Migrate from Splunk: take earliest= and latest= out of the SPL. Each chunk passes its own window.");
+  if (!s.dataset)
+    out.push(s.mode === "paged" ? "Migrate from Splunk: choose the dataset that creates the search job." : "Migrate from Splunk: choose the Splunk dataset.");
+  if (s.mode === "paged") {
+    if (!s.resultsDataset)
+      out.push("Migrate from Splunk: choose the dataset that reads the job's results.");
+    if (opts.verifyCounts && !s.statusDataset)
+      out.push("Migrate from Splunk: Verify counts needs the status dataset (it reads Splunk's resultCount).");
+    if (s.pageSize !== void 0 && (s.pageSize < 1 || s.pageSize > SPLUNK_PAGE_MAX))
+      out.push(`Migrate from Splunk: page size must be 1 to ${SPLUNK_PAGE_MAX.toLocaleString("en-US")}.`);
+  }
+  return out;
+}
+
 // shared/historySource.ts
 var HISTORY_QUERY = 'dataset="$vt_results"';
 var HISTORY_MAX_JOBS = 5e3;
@@ -58,6 +151,8 @@ function historyQuery(jobId) {
   return `dataset="$vt_results" jobId="${cleanId(jobId)}"`;
 }
 function chunkSourceQuery(config, chunk) {
+  if (config.splunk?.mode === "paged" && chunk?.splunk?.phase === "page")
+    return pagedSourceQuery(config, chunk);
   if (!isHistoryRun(config))
     return config.query;
   if (!chunk?.sourceJobId)
@@ -509,6 +604,8 @@ function resultsLimitPrefix(maxResults) {
   return `set max_results_per_search=${maxResults}; `;
 }
 function chunkQuery(config, runId, cacheTag, chunk) {
+  if (chunk && isSplunkControl(config, chunk))
+    return pagedSourceQuery(config, chunk);
   return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag, chunk);
 }
 function chunkStages(config, runId, cacheTag, chunk) {
@@ -610,8 +707,11 @@ function setsParam(query, name) {
   const n2 = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(^|[^\\w.])${n2}\\s*==?\\s*\\S`).test(query);
 }
-function withTimeArgs(query, datasetId, params) {
-  const args = params.map((p) => `${p.name}='{{${p.time === "end" ? "latest" : "earliest"}}}'`).join(" ");
+function unsetText(names) {
+  return `The query doesn't set ${names.join(" and ")}, so Cribl fails the search ("must be set to exact values by Provider"). Add ${names.map((n2) => `${n2}='\u2026'`).join(" ")} with the value the API needs.`;
+}
+function withTimeArgs(query, datasetId, params2) {
+  const args = params2.map((p) => `${p.name}='{{${p.time === "end" ? "latest" : "earliest"}}}'`).join(" ");
   if (!args)
     return query;
   const term = new RegExp(String.raw`\bdataset\s*=\s*(${kqlString(datasetId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|${datasetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\b)`, "i");
@@ -621,40 +721,40 @@ function withTimeArgs(query, datasetId, params) {
   const at = m.index + m[0].length;
   return `${query.slice(0, at)} ${args}${query.slice(at)}`;
 }
-function providerAdvice(query, ds, p) {
-  const params = endpointParams(p, ds.enabledEndpoints);
-  const missing = params.filter((x) => !x.reserved && !setsParam(query, x.name)).map((x) => x.name);
-  const time = params.filter((x) => x.time && !x.reserved);
-  const reserved = params.filter((x) => x.reserved).map((x) => `\${${x.name}}`);
-  const takes = params.length ? `Its endpoint takes ${params.map((x) => `${x.name}${x.time ? ` (${x.time} time)` : ""}`).join(", ")}.` : "Its endpoint takes no arguments, so no time range either:";
-  const head = `${ds.id} is a Generic HTTP API dataset (provider ${p.id}). ${takes}`;
+function providerAdvice(query, ds2, p) {
+  const params2 = endpointParams(p, ds2.enabledEndpoints);
+  const missing = params2.filter((x) => !x.reserved && !setsParam(query, x.name)).map((x) => x.name);
+  const time = params2.filter((x) => x.time && !x.reserved);
+  const reserved = params2.filter((x) => x.reserved).map((x) => `\${${x.name}}`);
+  const takes = params2.length ? `Its endpoint takes ${params2.map((x) => `${x.name}${x.time ? ` (${x.time} time)` : ""}`).join(", ")}.` : "Its endpoint takes no arguments, so no time range either:";
+  const head = `${ds2.id} is a Generic HTTP API dataset (provider ${p.id}). ${takes}`;
   if (reserved.length) {
-    return { level: "warning", params, missing, message: `${head} It uses ${reserved.join(" and ")}, which Cribl refuses for a provider ("must be set to exact values by Provider"). Rename them in the provider, for example \${startTime} and \${endTime}, then pass them with {{earliest}} and {{latest}}.` };
+    return { level: "warning", params: params2, missing, message: `${head} It uses ${reserved.join(" and ")}, which Cribl refuses for a provider ("must be set to exact values by Provider"). Rename them in the provider, for example \${startTime} and \${endTime}, then pass them with {{earliest}} and {{latest}}.` };
   }
   if (!time.length) {
     return {
       level: "warning",
-      params,
+      params: params2,
       missing,
-      message: `${head}${params.length ? " None of them is a time range, so" : ""} every chunk calls the API the same way and gets the same events. Events without a time of their own are stamped with their chunk's end, so each chunk delivers another copy. Use one chunk for the whole range, or add time parameters to the provider.${missing.length ? ` The query doesn't set ${missing.join(", ")}.` : ""}`
+      message: `${head}${params2.length ? " None of them is a time range, so" : ""} every chunk calls the API the same way and gets the same events. Events without a time of their own are stamped with their chunk's end, so each chunk delivers another copy. Use one chunk for the whole range, or add time parameters to the provider.${missing.length ? ` ${unsetText(missing)}` : ""}`
     };
   }
   const missingTime = time.filter((x) => missing.includes(x.name));
   if (missingTime.length) {
-    const fix = withTimeArgs(query, ds.id, missingTime);
+    const fix = withTimeArgs(query, ds2.id, missingTime);
     return {
       level: "warning",
-      params,
+      params: params2,
       missing,
       fix,
-      message: `${head} The query doesn't pass ${missingTime.map((x) => x.name).join(" and ")}, so every chunk asks the API for the same range: events without a time of their own come back once per chunk, and events with one are dropped outside each window. Pass ${missingTime.map((x) => `${x.name}='{{${x.time === "end" ? "latest" : "earliest"}}}'`).join(" ")}, or compute them with earliestTime() and latestTime().${missing.length > missingTime.length ? ` It also doesn't set ${missing.filter((m) => !missingTime.some((t2) => t2.name === m)).join(", ")}.` : ""}`
+      message: `${head} The query doesn't pass ${missingTime.map((x) => x.name).join(" and ")}, so every chunk asks the API for the same range: events without a time of their own come back once per chunk, and events with one are dropped outside each window. Pass ${missingTime.map((x) => `${x.name}='{{${x.time === "end" ? "latest" : "earliest"}}}'`).join(" ")}, or compute them with earliestTime() and latestTime().${missing.length > missingTime.length ? ` ${unsetText(missing.filter((m) => !missingTime.some((t2) => t2.name === m)))}` : ""}`
     };
   }
   return {
     level: missing.length ? "warning" : "info",
-    params,
+    params: params2,
     missing,
-    message: `${head} The query passes the time range (${time.map((x) => x.name).join(", ")}), so each chunk asks for its own window.${missing.length ? ` It doesn't set ${missing.join(", ")}; the request may fail or return everything.` : ""}`
+    message: `${head} The query passes the time range (${time.map((x) => x.name).join(", ")}), so each chunk asks for its own window.${missing.length ? ` ${unsetText(missing)}` : ""}`
   };
 }
 
@@ -829,8 +929,23 @@ function resultsHeader(text) {
   }
 }
 var ms = (v) => typeof v === "number" && v > 0 ? v : void 0;
+function jobError(item) {
+  const info = item?.completionInfo;
+  if (info !== void 0 && info !== null && info !== "")
+    return typeof info === "string" ? info : JSON.stringify(info);
+  const errs = item?.errorStateConfig?.errors;
+  const msgs = Array.isArray(errs) ? errs.map((e) => typeof e?.message === "string" ? e.message.replace(/^Error running search:\s*/, "") : "").filter(Boolean) : [];
+  if (!msgs.length)
+    return void 0;
+  return [...new Set(msgs)].map((m) => {
+    const unset = m.match(/must be set to exact values by Provider\s+(\S+):\s*(.+)$/);
+    if (!unset)
+      return m;
+    const names = unset[2].split(/\s*,\s*/).filter(Boolean);
+    return `${m}. The query must set ${names.join(" and ")} for provider ${unset[1]}, for example ${names.map((n2) => `${n2}='\u2026'`).join(" ")}.`;
+  }).join(" ");
+}
 function toJobInfo(item) {
-  const info = item.completionInfo;
   return {
     id: String(item.id ?? ""),
     query: String(item.query ?? ""),
@@ -844,7 +959,7 @@ function toJobInfo(item) {
     created: ms(item.timeCreated),
     started: ms(item.timeStarted),
     completed: ms(item.timeCompleted),
-    completionInfo: info === void 0 || info === null ? void 0 : typeof info === "string" ? info : JSON.stringify(info),
+    completionInfo: jobError(item),
     raw: item
   };
 }
@@ -892,10 +1007,8 @@ var CriblApi = class {
       const res = await this.call(this.job(id));
       if (!res.ok)
         return void 0;
-      const info = (await res.json())?.items?.[0]?.completionInfo;
-      if (!info)
-        return void 0;
-      return typeof info === "string" ? info : JSON.stringify(info).slice(0, 400);
+      const info = jobError((await res.json())?.items?.[0]);
+      return info?.slice(0, 400);
     } catch {
       return void 0;
     }
@@ -2096,15 +2209,15 @@ var UNIT_WORD = {
 };
 var MAX_LAKE_PARTITIONS = 3;
 var HIGH_CARDINALITY = /^(account_?id|accountid|host(name)?|ip|src_?ip|dest_?ip|user(name)?|id|uid|guid|file|path)$/i;
-function partitionAdvice(ds) {
-  const kind = `${ds.type ?? ""} ${ds.provider ?? ""}`;
-  if (ds.lakehouse)
+function partitionAdvice(ds2) {
+  const kind = `${ds2.type ?? ""} ${ds2.provider ?? ""}`;
+  if (ds2.lakehouse)
     return { coarse: false, summary: "Lakehouse dataset: indexed by time.", securityLake: false, partitions: [] };
-  if (/cribl_lake/i.test(kind) && !ds.path) {
+  if (/cribl_lake/i.test(kind) && !ds2.path) {
     return { coarse: false, summary: "Cribl Lake dataset: partitioned by hour.", securityLake: false, criblLake: true, partitions: [] };
   }
-  const layout = parsePartitionPath(ds.path);
-  const securityLake = /^aws-security-data-lake-/i.test(ds.bucket ?? "") || /eventDay=/i.test(ds.path ?? "") || /security.?lake/i.test(kind);
+  const layout = parsePartitionPath(ds2.path);
+  const securityLake = /^aws-security-data-lake-/i.test(ds2.bucket ?? "") || /eventDay=/i.test(ds2.path ?? "") || /security.?lake/i.test(kind);
   if (!layout) {
     if (!securityLake)
       return { coarse: false, summary: "Partitioning not known.", securityLake, partitions: [] };
@@ -2142,8 +2255,8 @@ function runDestinations(config) {
   return config.send ? [{ id: "d1", kind: "stream", send: config.send }] : [];
 }
 function routedText(outputs, plans = []) {
-  const ds = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
-  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds(o)}` : o).join(", ");
+  const ds2 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
+  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds2(o)}` : o).join(", ");
 }
 function describeDestination(d) {
   if (d.kind === "stream") {
@@ -2559,6 +2672,7 @@ function resetChunk(c) {
     "droppedCount",
     "maybeTruncated",
     "sourceCapped",
+    "splunk",
     "countIsMinimum",
     "error",
     "startedAt",
@@ -3032,10 +3146,17 @@ function validateSetup(config, settings) {
   const errors = { push: (...m) => void out.push(...m.map((message) => ({ step, message }))) };
   if (!config.name.trim())
     errors.push("Give the run a name.");
-  for (const i of checkQuery(config.query, config.delivery))
-    if (i.level === "error")
-      errors.push(i.message);
+  if (!(config.splunk && !config.query.trim())) {
+    for (const i of checkQuery(config.query, config.delivery))
+      if (i.level === "error")
+        errors.push(i.message);
+  }
   errors.push(...validateHistory(config));
+  if (config.splunk) {
+    errors.push(...splunkProblems(config.splunk, { verifyCounts: config.verifyCounts }));
+    if (config.splunk.mode === "paged" && config.lateRecountMinutes)
+      errors.push("Migrate from Splunk: Recount for late data works with oneshot runs only (a job + pages run counts with each chunk's Splunk job).");
+  }
   step = 1;
   if (!(config.latest > config.earliest))
     errors.push("The end time must be after the start time.");
@@ -4778,7 +4899,10 @@ async function httpDatasetCheck(ctx, d, query) {
   if (!d.provider)
     return void 0;
   const pv = await ctx.api.httpProvider(d.provider).catch(() => void 0);
-  return pv ? providerAdvice(query, d, pv) : void 0;
+  if (!pv)
+    return void 0;
+  const a = providerAdvice(query, d, pv);
+  return a ? { ...a, splunk: pv.endpoints.some((e) => isSplunkUrl(e.url)) } : void 0;
 }
 
 // shared/engineSizing.ts
@@ -4965,7 +5089,8 @@ function configFromSpec(spec, settings, opts) {
   } : void 0;
   const config = {
     name: spec.name?.trim() || `Run ${new Date(opts.nowSec * 1e3).toISOString().slice(0, 16).replace("T", " ")} UTC`,
-    query: spec.query ?? "",
+    query: spec.splunk ? splunkRunQuery(spec.splunk) : spec.query ?? "",
+    ...spec.splunk ? { splunk: spec.splunk } : {},
     earliest,
     latest,
     chunkSeconds: size.seconds,
@@ -5003,7 +5128,7 @@ function configFromSpec(spec, settings, opts) {
     tags: spec.tags?.length ? { field: DEFAULT_TAG_FIELD, templates: spec.tags, values: [] } : void 0,
     eventTime: spec.eventTimeField?.trim() ? { field: spec.eventTimeField.trim(), unit: spec.eventTimeUnit ?? "auto" } : void 0,
     maxResults: spec.maxResults,
-    ...spec.sourceLimit && spec.sourceLimit > 0 ? { sourceLimit: Math.round(spec.sourceLimit) } : {},
+    ...spec.sourceLimit && spec.sourceLimit > 0 && spec.splunk?.mode !== "paged" ? { sourceLimit: Math.round(spec.sourceLimit) } : {},
     targetEvents: spec.chunk ? void 0 : spec.targetEvents,
     adaptive: spec.adaptive ?? true,
     stallMinutes: (spec.stallMinutes ?? DEFAULT_STALL_MINUTES) || void 0,
@@ -5637,8 +5762,8 @@ function configSummary(c) {
 }
 var SPEC_SCHEMA = {
   type: "object",
-  description: "The run. Only query and earliest are required; everything else has the same default as New run.",
-  required: ["query", "earliest"],
+  description: "The run. Give query (or splunk) and earliest; everything else has the same default as New run.",
+  required: ["earliest"],
   properties: {
     name: { type: "string" },
     query: { type: "string", description: 'KQL, e.g. dataset="cribl_logs" | where level=="error". No time range, export or send: the app adds those.' },
@@ -5701,6 +5826,19 @@ var SPEC_SCHEMA = {
     autoSend: { type: "boolean", description: "lake: send without waiting for send_cache." },
     rowLimit: { type: "number" },
     maxResults: { type: "number", description: "set max_results_per_search for each chunk." },
+    splunk: {
+      type: "object",
+      description: "Migrate from Splunk (search head through Generic HTTP API datasets). Give this instead of query: the app builds the query. mode oneshot = one dataset, at most 50,000 events per chunk; paged = job dataset (returns sid), optional status dataset (isDone, resultCount), results dataset (sid, offset, count). Archived DDSS/SmartStore buckets on S3 are an ordinary dataset: use query instead.",
+      properties: {
+        mode: { type: "string", enum: ["oneshot", "paged"] },
+        spl: { type: "string", description: "SPL without earliest=/latest=, e.g. index=fw sourcetype=pan:traffic." },
+        dataset: { type: "string", description: "oneshot: the Splunk dataset. paged: the dataset that creates the job." },
+        statusDataset: { type: "string" },
+        resultsDataset: { type: "string" },
+        pageSize: { type: "number", description: "paged: events per page, up to 50000. Default 10000." }
+      },
+      required: ["mode", "spl", "dataset"]
+    },
     sourceLimit: { type: "number", description: "Generic HTTP API sources only: most events the API returns per call when it cannot page (Exabeam Search API: 3000). Chunks are sized under it; a chunk returning that many is marked cut off." },
     retries: { type: "number" },
     timeoutMinutes: { type: "number" },
@@ -5778,9 +5916,15 @@ async function estimateRange(ctx, query, earliest, latest) {
 }
 async function planRun(ctx, args) {
   let spec = args.spec;
+  if (spec && typeof spec === "object" && spec.splunk) {
+    const s = spec.splunk;
+    if (s.mode !== "oneshot" && s.mode !== "paged")
+      return fail("spec.splunk.mode must be oneshot or paged.");
+    spec = { ...spec, query: splunkRunQuery(s), sourceLimit: s.mode === "oneshot" ? spec.sourceLimit || SPLUNK_ONESHOT_LIMIT : void 0 };
+  }
   if (!spec || typeof spec !== "object" || typeof spec.query !== "string")
     return fail("Give spec with at least query and earliest.");
-  const http = await httpDatasets(ctx, spec.query);
+  const http = spec.splunk ? [] : await httpDatasets(ctx, spec.query);
   let timeArgsAdded;
   for (const d of http) {
     const a = await httpDatasetCheck(ctx, d, spec.query);
@@ -5803,13 +5947,15 @@ async function planRun(ctx, args) {
     if (typeof args.events === "number" && args.events >= 0) {
       est = { rate: args.events / range, events: args.events, bytes: typeof args.bytes === "number" ? args.bytes : void 0, peak: 1, coverage: 1 };
       estimateNote = "Using the event count you gave.";
+    } else if (spec.splunk) {
+      estimateNote = spec.splunk.mode === "oneshot" ? "Not estimated (a oneshot call stops at 50,000 events). Chunks that return 50,000 are marked cut off. Give events (from Splunk: | tstats count where index=\u2026) to size chunks under the limit." : "Not estimated: give events (from Splunk: | tstats count where index=\u2026) to size chunks; each chunk is checked against Splunk's own count.";
     } else if (args.estimate !== false && (!spec.chunk || ctx.where === "browser")) {
       ({ est, note: estimateNote } = await estimateRange(ctx, spec.query, earliest, latest));
     }
   }
   const writes = delivery !== "search";
   const exportKind = delivery === "export-lake" ? "lake" : delivery === "export-search" ? "search" : void 0;
-  const sourceLimit = http.length && spec.sourceLimit && spec.sourceLimit > 0 ? spec.sourceLimit : void 0;
+  const sourceLimit = (http.length || spec.splunk) && spec.sourceLimit && spec.sourceLimit > 0 ? spec.sourceLimit : void 0;
   let recommendation;
   let size = parseChunk(spec.chunk);
   if (!size && earliest !== void 0 && latest !== void 0 && latest > earliest) {
@@ -5863,6 +6009,9 @@ async function planRun(ctx, args) {
     else if (a)
       plan.warnings.push(a.message);
     plan.warnings.push(sourceLimit ? `Chunks are sized so the busiest stays at half of the API's ${num2(sourceLimit)} events per request; a chunk that returns ${num2(sourceLimit)} is marked as cut off by the API${built.config && retrySafe({ config: built.config }) ? " and split" : ""}.` : `${http.map((d) => d.id).join(", ")} ${http.length > 1 ? "are Generic HTTP API datasets" : "is a Generic HTTP API dataset"}. If the API returns at most N events per call and can't page (Exabeam's Search API: 3,000), give spec.sourceLimit so chunks stay under it; otherwise the API silently cuts chunks off. Search time isn't estimated for HTTP APIs.`);
+  }
+  if (spec.splunk) {
+    plan.warnings.push(spec.splunk.mode === "oneshot" ? `Migrate from Splunk, oneshot: each chunk is one call to ${spec.splunk.dataset}, at most ${num2(SPLUNK_ONESHOT_LIMIT)} events; Verify counts asks Splunk to count each window.` : `Migrate from Splunk, job and pages: each chunk starts a Splunk search job on ${spec.splunk.dataset}, waits for it${spec.splunk.statusDataset ? ` (${spec.splunk.statusDataset})` : ""}, then reads ${spec.splunk.resultsDataset} a page at a time. Keep parallel searches at a time within the Splunk role's search quota (srchJobsQuota).`);
   }
   return plan;
 }
@@ -6318,8 +6467,8 @@ var AGENT_TOOLS = [
     readOnly: true,
     inputSchema: { type: "object", properties: {} },
     async run(ctx) {
-      const ds = await ctx.api.searchDatasets();
-      return ok(ds.map((d) => {
+      const ds2 = await ctx.api.searchDatasets();
+      return ok(ds2.map((d) => {
         const p = partitionAdvice(d);
         return { id: d.id, kind: datasetKind(d), type: d.type, provider: d.provider, ...d.type === HTTP_DATASET_TYPE ? { http: "Generic HTTP API: call check_http_dataset with the query before answering or planning (its provider may take no time range, so every chunk would return the same events). Pass the time range as arguments ({{earliest}}/{{latest}} or earliestTime()), and set spec.sourceLimit if the API caps events per call." } : {}, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
       }));
@@ -6344,7 +6493,7 @@ var AGENT_TOOLS = [
       const a = await httpDatasetCheck(ctx, d, query);
       if (!a)
         return ok({ datasetId: id, provider: d.provider, http: true, note: "Could not read the provider; pass its time arguments with {{earliest}}/{{latest}} or earliestTime()/latestTime()." });
-      return ok({ datasetId: id, provider: d.provider, params: a.params, missing: a.missing, level: a.level, advice: a.message, ...a.fix ? { fixedQuery: a.fix } : {} });
+      return ok({ datasetId: id, provider: d.provider, params: a.params, missing: a.missing, level: a.level, advice: a.message, ...a.fix ? { fixedQuery: a.fix } : {}, ...a.splunk ? { splunk: "This provider calls Splunk's search API. To migrate Splunk data, plan with spec.splunk instead of a query (mode oneshot for one call per chunk, at most 50,000 events; paged for a search job read a page at a time), with the SPL and the dataset ids." } : {} });
     }
   },
   {
