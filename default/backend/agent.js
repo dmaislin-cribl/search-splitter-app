@@ -975,6 +975,21 @@ var CriblApi = class {
       return toError(res);
     return replyText(await res.text());
   }
+  /**
+   * Billy with the app's tools as native tools (shared/agent/native.ts): posts the request and
+   * returns the open NDJSON response, so the caller can read it as it streams.
+   */
+  async billyAgent(agent, body, appId, signal) {
+    const res = await this.call(`/ai/q/agents/${encodeURIComponent(agent)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/x-ndjson, application/json", "x-context": xContext(appId) },
+      body: JSON.stringify(body),
+      signal
+    });
+    if (!res.ok)
+      return toError(res);
+    return res;
+  }
   intelligence(datasetId) {
     return `/ai/settings/dataset-intelligence/${encodeURIComponent(datasetId)}`;
   }
@@ -4753,6 +4768,18 @@ var PLAN_PROPS = {
   bytes: { type: "number", description: "Bytes of _raw over the range, if known." },
   estimate: { type: "boolean", description: "Count or sample events to size chunks (default true). Runs small count searches." }
 };
+var PLAN_ID_PROP = { type: "string", description: "plan_run's planId (from startRunArgs), instead of spec. Only in the app's own chat." };
+function withPlan(ctx, args) {
+  if (args.planId === void 0)
+    return args;
+  const id = String(args.planId);
+  const spec = ctx.plans?.get(id);
+  if (!spec)
+    return fail(ctx.plans ? `No plan ${id} in this chat. Call plan_run again.` : "planId only works in the app's own chat; pass spec.");
+  const rest = { ...args };
+  delete rest.planId;
+  return { ...rest, spec: rest.spec ?? spec };
+}
 async function measure(ctx, query, earliest, latest) {
   const t0 = Date.now();
   const poll = ctx.where === "backend" ? 3e3 : 1e3;
@@ -4967,10 +4994,10 @@ async function startPlanned(ctx, args, confirm, p, again) {
     ...routingSummary(plannedSetups("<run>", c), (x) => routedTargets(c).find((t2) => t2.key === x.key)?.send.routing),
     ...p.advice && p.advice.peak > p.advice.capacity && (!p.parts || mode === "parallel") && !start ? [`Note: ${p.advice.lines[p.advice.lines.length - 1]}`] : []
   ];
+  if (p.approval.length && !args.approve)
+    return fail("This run needs approval. Tell the user why (needsApproval), and call again with approve: true only if they approve the cost.", { needsApproval: p.approval });
   if (!confirm)
     return confirmFirst(lines, again);
-  if (p.approval.length && !args.approve)
-    return fail("This run needs approval. Ask the user to approve the cost, then call again with approve: true and confirm: true.", { needsApproval: p.approval });
   const extras = {
     estimate: { totalSeconds: p.cost.totalSeconds, events: p.cost.events, bytes: p.cost.bytes, searchSeconds: p.cost.searchSeconds, searches: p.cost.chunks, streamBytes: p.cost.streamBytes },
     approval: p.approval.length ? { by: ctx.user, at: nowMs(ctx), reasons: p.approval } : void 0,
@@ -5209,7 +5236,7 @@ var AGENT_TOOLS = [
           "Each chunk summarizes separately: counts and sums add up across chunks, averages and distinct counts do not.",
           "To cap events per chunk, add | limit N to the query."
         ],
-        workflow: "plan_run first (errors, estimate, recommended chunk size, approval needs, overlaps), show the plan, then start_run with plan_run's startRunArgs. Every change returns needs_confirmation first; repeat the call with confirm: true only after the user agrees.",
+        workflow: ctx.where === "browser" ? "plan_run first (errors, estimate, recommended chunk size, approval needs, overlaps), show the plan, then start_run with plan_run's startRunArgs (its planId). Every change is shown to the user as an approval card and runs only if they approve; the tool result says what happened." : "plan_run first (errors, estimate, recommended chunk size, approval needs, overlaps), show the plan, then start_run with plan_run's startRunArgs. Every change returns needs_confirmation first; repeat the call with confirm: true only after the user agrees.",
         limits: { maxChunksPerRun: s.maxChunks, maxConcurrency: s.maxConcurrency, approvalAboveTB: s.approvalBytes / 1e12 || "off", approvalAboveSearchHours: s.approvalSearchHours || "off" },
         startingManyRuns: "Several runs at once (split parts, or a batch the user asks for) can overload Cribl Search. plan_run's startAdvice compares the searches they would run at once with the Usage Group's concurrent-search limit and recommends a startMode: sequential (back to back, cascade), staggered (starts staggerMinutes apart) or parallel (all at once, when it fits). For a batch of separate runs use startAfterRunId to cascade or startDelayMinutes to stagger. For schedules due at the same time, set jitterMinutes. The engine also slows down on its own when Cribl throttles, tunes parallel searches at a time to throughput (tuneConcurrency, default on), starts chunks launchGapSeconds apart, and restarts chunks whose search makes no progress for stallMinutes. Exports always go through the Search coordinator; for the fastest bulk move suggest Direct to Stream (send runs on the executors) unless the query sorts, summarizes, joins or limits first.",
         notAvailableToAI: "Deleting runs, datasets, caches or schedules, changing Usage Group results limits, and moving runs between engines. Point the user to Runs, Datasets, Schedules or New run \u2192 Results limit in the app.",
@@ -5383,7 +5410,14 @@ var AGENT_TOOLS = [
       const p = await planRun(ctx, args);
       if (isOutcome(p))
         return p;
-      return ok(planResult(p), p.errors.length ? "The run has problems to fix before it can start." : "Ready to start with start_run.");
+      const plan = planResult(p);
+      let result = plan;
+      if (ctx.plans) {
+        const planId = `plan_${ctx.plans.size + 1}`;
+        ctx.plans.set(planId, p.spec);
+        result = { ...plan, startRunArgs: { planId, events: plan.startRunArgs.events, bytes: plan.startRunArgs.bytes } };
+      }
+      return ok(result, p.errors.length ? "The run has problems to fix before it can start." : "Ready to start with start_run.");
     }
   },
   {
@@ -5393,9 +5427,9 @@ var AGENT_TOOLS = [
     readOnly: false,
     inputSchema: {
       type: "object",
-      required: ["spec"],
       properties: {
         ...PLAN_PROPS,
+        planId: PLAN_ID_PROP,
         splitParts: { type: "boolean" },
         startMode: { type: "string", enum: ["sequential", "staggered", "parallel"], description: "Split parts only: back to back (default), staggered starts, or all at once. plan_run's startAdvice recommends one." },
         staggerMinutes: { type: "number", description: `startMode staggered: minutes between starts (default ${DEFAULT_STAGGER_MINUTES}).` },
@@ -5407,11 +5441,14 @@ var AGENT_TOOLS = [
         acknowledgeSecrets: { type: "boolean" }
       }
     },
-    async run(ctx, args, { confirm }) {
+    async run(ctx, given, { confirm }) {
+      const args = withPlan(ctx, given);
+      if (isOutcome(args))
+        return args;
       const p = await planRun(ctx, args);
       if (isOutcome(p))
         return p;
-      return startPlanned(ctx, args, confirm, p, { startRunArgs: { ...args, spec: p.spec } });
+      return startPlanned(ctx, args, confirm, p, { startRunArgs: given.planId ? given : { ...args, spec: p.spec } });
     }
   },
   {
@@ -5583,8 +5620,11 @@ var AGENT_TOOLS = [
     title: "Schedule a run",
     description: "Start a run once at a set time, or repeatedly (every N hours/days/weeks over the period that just ended, back to back, with a delay for late data). Asks to confirm first.",
     readOnly: false,
-    inputSchema: { type: "object", required: ["spec"], properties: SCHEDULE_PROPS },
-    async run(ctx, args, { confirm }) {
+    inputSchema: { type: "object", properties: { ...SCHEDULE_PROPS, planId: PLAN_ID_PROP } },
+    async run(ctx, given, { confirm }) {
+      const args = withPlan(ctx, given);
+      if (isOutcome(args))
+        return args;
       const s = await buildSchedule(ctx, args);
       if (isOutcome(s))
         return s;
@@ -5599,8 +5639,11 @@ var AGENT_TOOLS = [
     title: "Change a schedule",
     description: "Change a schedule in place: name, the run (spec), when, how often. Give only what changes. Asks to confirm first.",
     readOnly: false,
-    inputSchema: { type: "object", required: ["scheduleId"], properties: { scheduleId: { type: "string" }, ...SCHEDULE_PROPS } },
-    async run(ctx, args, { confirm }) {
+    inputSchema: { type: "object", required: ["scheduleId"], properties: { scheduleId: { type: "string" }, ...SCHEDULE_PROPS, planId: PLAN_ID_PROP } },
+    async run(ctx, given, { confirm }) {
+      const args = withPlan(ctx, given);
+      if (isOutcome(args))
+        return args;
       const existing = (await ctx.store.schedules()).find((x) => x.id === args.scheduleId);
       if (!existing)
         return fail(`No schedule with id ${String(args.scheduleId)}. Use list_schedules.`);
