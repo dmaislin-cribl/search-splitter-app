@@ -515,6 +515,25 @@ function newCacheTag(runId, chunkId, attempt) {
 var DS_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[A-Za-z0-9_*-]+)`;
 var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+dataset\s*=\s*${DS_VALUE})+\s*\)`, "i");
 
+// shared/httpProvider.ts
+function readProvider(raw) {
+  const o = raw;
+  if (!o || typeof o.id !== "string")
+    return void 0;
+  const eps = Array.isArray(o.availableEndpoints) ? o.availableEndpoints : [];
+  return {
+    id: o.id,
+    endpoints: eps.filter((e) => !!e && typeof e === "object").map((e) => ({
+      name: String(e.name ?? ""),
+      url: typeof e.url === "string" ? e.url : void 0,
+      method: typeof e.method === "string" ? e.method : void 0,
+      body: typeof e.body === "string" ? e.body : void 0,
+      dataField: typeof e.dataField === "string" ? e.dataField : void 0,
+      headers: Array.isArray(e.headers) ? e.headers : void 0
+    }))
+  };
+}
+
 // shared/billy.ts
 function agentRequest(messages, sessionId, turnId) {
   return { messages, sessionId, turnId, stream: false, context: { resources: { availableDatasets: [] }, files: {} }, tools: [] };
@@ -1410,9 +1429,20 @@ var CriblApi = class {
         intelligenceEnabled: typeof d.intelligenceEnabled === "boolean" ? d.intelligenceEnabled : void 0,
         engine: typeof d.engine === "string" ? d.engine : void 0,
         path: typeof d.path === "string" && d.path ? d.path : void 0,
-        bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0
+        bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0,
+        enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0
       };
     }).sort((a, b) => a.id.localeCompare(b.id));
+  }
+  /** A Generic HTTP API provider's endpoints (shared/httpProvider.ts), or undefined if Cribl has none by that id. */
+  async httpProvider(id) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/dataset-providers/${encodeURIComponent(id)}`);
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    return readProvider(body?.items?.[0] ?? body);
   }
   /** Deletes a Search (Lakehouse) dataset with all of its data. Cannot be undone. */
   async deleteSearchDataset(id) {
@@ -2361,8 +2391,17 @@ function rowLimitApplies(config) {
     return config.export?.kind === "search" && !!config.export.tee;
   return false;
 }
+function sourceCapped(config, count) {
+  const lim = config.sourceLimit;
+  return !!lim && lim > 0 && count !== void 0 && count >= lim;
+}
 function keptResultsCapCount(config) {
   return config.delivery === "export" && config.export?.kind === "lake" && !!config.export.tee;
+}
+function retrySafe(run) {
+  if (!writesAsItRuns(run.config.delivery))
+    return true;
+  return run.config.delivery === "export" && !!run.config.export?.tag;
 }
 
 // shared/engine/core.ts
@@ -2401,6 +2440,7 @@ function resetChunk(c) {
     "sentCount",
     "droppedCount",
     "maybeTruncated",
+    "sourceCapped",
     "countIsMinimum",
     "error",
     "startedAt",
@@ -2684,43 +2724,46 @@ async function completeChunk(run, c, deps) {
       delete c.eventsScanned;
   }
   const atLimit = rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= rowLimit;
-  c.maybeTruncated = atLimit && rowLimitApplies(run.config);
+  const bySource = sourceCapped(run.config, c.eventCount ?? c.sentCount);
+  c.maybeTruncated = atLimit && rowLimitApplies(run.config) || bySource;
+  if (bySource)
+    c.sourceCapped = true;
+  else
+    delete c.sourceCapped;
   c.countIsMinimum = atLimit && keptResultsCapCount(run.config);
   if (!c.countIsMinimum)
     delete c.countIsMinimum;
   c.completedAt = now;
   c.jobStatus = "completed";
   delete c.error;
-  if (c.maybeTruncated && run.config.autoSplit && delivery === "search" && trySplit(run, c, now))
+  if (c.maybeTruncated && (run.config.autoSplit && delivery === "search" || bySource && retrySafe(run)) && trySplit(run, c, now, bySource ? "source" : "rows"))
     return;
   c.status = "completed";
   if (c.droppedCount) {
     c.error = `${c.droppedCount.toLocaleString()} events were dropped by the ${delivery === "export" ? "export" : "send"} operator.`;
     log(run, now, "warn", c.error, c.id);
   }
-  if (c.maybeTruncated) {
+  if (c.sourceCapped) {
+    log(run, now, "warn", `Returned ${(c.eventCount ?? c.sentCount)?.toLocaleString()} events, the data source's limit per request (${run.config.sourceLimit?.toLocaleString()}), so the API probably cut it off. ${retrySafe(run) ? "It is already at the minimum chunk size." : "This delivery may already have sent those events, so it is not re-run on its own: re-run it with smaller chunks if events are missing."}`, c.id);
+  } else if (c.maybeTruncated) {
     log(run, now, "warn", `Returned ${c.eventCount?.toLocaleString()} events, at or above the row limit. Results may be truncated.`, c.id);
   }
   if (c.countIsMinimum) {
     log(run, now, "info", `The search job kept only the first ${c.eventCount?.toLocaleString()} results (tee=true), so at least that many events were exported. The export itself wrote every event${run.config.export?.tag ? "; the exact count follows when the run finishes" : ""}.`, c.id);
   }
 }
-function trySplit(run, c, now) {
+function trySplit(run, c, now, why = "rows") {
   const halves = splitChunk(c, run.config.minChunkSeconds);
+  const what = why === "source" ? "the data source's limit per request" : "the row limit";
   if (!halves) {
-    log(run, now, "warn", "Hit the row limit but is already at the minimum chunk size, so it was not split.", c.id);
+    log(run, now, "warn", `Hit ${what} but is already at the minimum chunk size, so it was not split.`, c.id);
     return false;
   }
   c.status = "split";
   const idx = run.chunks.indexOf(c);
   run.chunks.splice(idx + 1, 0, ...halves);
-  log(run, now, "info", `Hit the row limit (${c.eventCount?.toLocaleString()} events). Split into ${halves[0].id} and ${halves[1].id}.`, c.id);
+  log(run, now, "info", `Hit ${what} (${(c.eventCount ?? c.sentCount)?.toLocaleString()} events). Split into ${halves[0].id} and ${halves[1].id}.`, c.id);
   return true;
-}
-function retrySafe(run) {
-  if (!writesAsItRuns(run.config.delivery))
-    return true;
-  return run.config.delivery === "export" && !!run.config.export?.tag;
 }
 function isQueueFull(reason) {
   return /queue limit reached|search queue (is )?full|too many (concurrent|queued) searches/i.test(reason);
@@ -3340,6 +3383,16 @@ function validateRun(run) {
       state: truncated.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
       detail: truncated.length ? `${n(truncated.length)} ${truncated.length === 1 ? "chunk" : "chunks"} returned ${n(run.config.rowLimit)} events or more and may be incomplete. Re-run with a smaller chunk size${run.config.delivery === "direct" || run.config.delivery === "export" ? "" : " or turn on auto-split"}.` : counted.length < leaves.length ? `Cribl did not report a count for ${n(leaves.length - counted.length)} ${leaves.length - counted.length === 1 ? "chunk" : "chunks"}.` : `All counts are under ${n(run.config.rowLimit)}${splits ? ` (${n(splits)} ${splits === 1 ? "chunk was" : "chunks were"} split automatically)` : ""}.`
     });
+  if (run.config.sourceLimit) {
+    const capped = leaves.filter((c) => c.sourceCapped);
+    const lim = n(run.config.sourceLimit);
+    checks.push({
+      id: "source-limit",
+      label: "No chunk reached the data source's limit",
+      state: capped.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
+      detail: capped.length ? `${n(capped.length)} ${capped.length === 1 ? "chunk" : "chunks"} returned ${lim} events, the API's limit per request, so the API probably cut ${capped.length === 1 ? "it" : "them"} off. ${retrySafe(run) ? "They are already at the minimum chunk size: narrow the query." : "Re-run them with smaller chunks (this delivery may send duplicates for the part already sent)."}` : counted.length < leaves.length ? `Not every chunk has a count yet.` : `Every chunk returned fewer than ${lim} events. Only what the query kept is counted, so a filter after the dataset can hide a cut-off call.`
+    });
+  }
   if (run.config.delivery === "direct") {
     const dropped = leaves.reduce((s, c) => s + (c.droppedCount ?? 0), 0);
     const sent = leaves.reduce((s, c) => s + (c.sentCount ?? 0), 0);
@@ -3434,7 +3487,9 @@ function chunkVerdicts(run) {
     if (c.status !== "completed") {
       (finished ? review : missing).push(finished ? `Did not complete (${c.status}).` : "Not finished yet.");
     } else {
-      if (c.maybeTruncated)
+      if (c.sourceCapped)
+        review.push(`Reached the data source's limit per request (${n(run.config.sourceLimit ?? 0)}), so the API probably cut it off.`);
+      else if (c.maybeTruncated)
         review.push(`Reached the row limit (${n(run.config.rowLimit)}), so it may be incomplete.`);
       if (c.droppedCount)
         review.push(`${n(c.droppedCount)} events dropped by ${d === "export" ? "export" : "send"}.`);
@@ -5384,8 +5439,13 @@ async function verifyCache(run, deps) {
     if (!c.cacheTag)
       continue;
     c.eventCount = byTag.get(c.cacheTag) ?? 0;
-    c.maybeTruncated = limit > 0 && c.eventCount >= limit && rowLimitApplies(run.config);
-    if (c.maybeTruncated && run.config.autoSplit && trySplit(run, c, now))
+    const bySource = sourceCapped(run.config, c.eventCount);
+    c.maybeTruncated = limit > 0 && c.eventCount >= limit && rowLimitApplies(run.config) || bySource;
+    if (bySource)
+      c.sourceCapped = true;
+    else
+      delete c.sourceCapped;
+    if (c.maybeTruncated && (run.config.autoSplit || bySource) && trySplit(run, c, now, bySource ? "source" : "rows"))
       split++;
   }
   if (split) {
@@ -5393,7 +5453,7 @@ async function verifyCache(run, deps) {
     delete cache.verifyCount;
     delete cache.verifyStableAt;
     delete cache.verifyNextAt;
-    log(run, now, "info", `Split ${split} ${split === 1 ? "chunk" : "chunks"} that hit the row limit; running the halves.`);
+    log(run, now, "info", `Split ${split} ${split === 1 ? "chunk" : "chunks"} that hit the row limit or the data source's limit per request; running the halves.`);
     return;
   }
   cache.verify = "completed";
@@ -5514,7 +5574,10 @@ async function verifyExport(run, deps) {
       continue;
     c.eventCount = counts.byTag.get(c.cacheTag) ?? 0;
     c.sentCount = c.eventCount;
-    c.maybeTruncated = limit > 0 && c.eventCount >= limit && rowLimitApplies(run.config);
+    c.sourceCapped = sourceCapped(run.config, c.eventCount) || void 0;
+    if (!c.sourceCapped)
+      delete c.sourceCapped;
+    c.maybeTruncated = limit > 0 && c.eventCount >= limit && rowLimitApplies(run.config) || !!c.sourceCapped;
     delete c.countIsMinimum;
     kept += c.eventCount;
   }
@@ -5883,7 +5946,12 @@ async function refreshCounts(run, deps) {
       continue;
     }
     const atLimit = run.config.rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= run.config.rowLimit;
-    c.maybeTruncated = atLimit && rowLimitApplies(run.config);
+    const bySource = sourceCapped(run.config, c.eventCount);
+    c.maybeTruncated = atLimit && rowLimitApplies(run.config) || bySource;
+    if (bySource)
+      c.sourceCapped = true;
+    else
+      delete c.sourceCapped;
     if (atLimit && keptResultsCapCount(run.config))
       c.countIsMinimum = true;
     updated++;

@@ -260,6 +260,49 @@ function fillTimeTokens(query, earliest, latest, nowMs2 = Date.now()) {
     throw new Error(`Unknown time token ${left[0]}. Use {{earliest}}, {{latest}}, or add :ms, :epoch, :epoch_ms or :date.`);
   return out;
 }
+var FIXED_TIME_ARG_ALL = /\b([A-Za-z_][\w]*)(\s*=\s*)(["'\u2018\u2019\u201c\u201d])\d{4}-\d{2}-\d{2}[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?(["'\u2018\u2019\u201c\u201d])/g;
+var START_NAME = /start|from|begin|since|after|earliest|min/i;
+var END_NAME = /end|to$|until|before|latest|max|stop/i;
+function withTimeTokens(query) {
+  let n2 = 0;
+  return query.replace(FIXED_TIME_ARG_ALL, (_m, name, eq) => {
+    const which = END_NAME.test(name) && !START_NAME.test(name) ? "latest" : START_NAME.test(name) ? "earliest" : n2 === 0 ? "earliest" : "latest";
+    n2++;
+    return `${name}${eq}'{{${which}}}'`;
+  });
+}
+var FIXED_TIME_ARG = /\b([A-Za-z_][\w]*)\s*=\s*["'\u2018\u2019\u201c\u201d]\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
+function usesSearchTime(query) {
+  return /\b(earliestTime|latestTime)\s*\(/.test(query);
+}
+var KQL_EXAMPLE = "let startISO = strftime(earliestTime(), '%Y-%m-%dT%H:%M:%SZ'); then | where startTime == startISO";
+var HTTP_DATASET_TYPE = "api_http";
+function httpTimeAdvice(query, datasets) {
+  const http = datasets.filter((d) => d.type === HTTP_DATASET_TYPE).map((d) => d.id);
+  if (!http.length)
+    return void 0;
+  const names = http.join(", ");
+  const what = http.length > 1 ? `${names} are Generic HTTP API datasets` : `${names} is a Generic HTTP API dataset`;
+  if (usesSearchTime(query)) {
+    return { level: "info", message: `${what}. The query reads earliestTime() and latestTime(), which follow each search's own window, so every chunk asks the API for its own slice; Test query uses the first chunk's window.` };
+  }
+  if (hasTimeTokens(query)) {
+    return { level: "info", message: `${what}. Each search fills {{earliest}} and {{latest}} with its own window, so every chunk asks the API for its own slice; Test query uses the first chunk's window.` };
+  }
+  const fixed = query.match(FIXED_TIME_ARG);
+  if (fixed) {
+    const fix = withTimeTokens(query);
+    return {
+      level: "warning",
+      message: `${what}, and the query sets ${fixed[1]} to a fixed date. Cribl doesn't pass the time range on to the API, so every chunk would ask for that same range and keep only the events inside its own window, and Test query finds nothing when the two don't overlap. Use {{earliest}} and {{latest}} instead, for example ${fixed[1]}='{{earliest}}', or compute the dates with earliestTime() and latestTime() (${KQL_EXAMPLE}).`,
+      ...fix !== query ? { fix } : {}
+    };
+  }
+  return {
+    level: "info",
+    message: `${what}. Cribl doesn't fill the API's own time arguments from the time range. If the API takes a time range, pass it one of two ways: with KQL (${KQL_EXAMPLE}), which also works in Cribl Search, or with tokens, startTime='{{earliest}}' endTime='{{latest}}', which the app fills for each search (formats :epoch, :epoch_ms, :ms, :date).`
+  };
+}
 function checkQuery(query, delivery) {
   const q = query.trim();
   const issues = [];
@@ -495,6 +538,9 @@ function chunkStages(config, runId, cacheTag, chunk) {
     }
   }
 }
+function writesAsItRuns(delivery) {
+  return delivery === "direct" || delivery === "export";
+}
 function exportCleanQuery(datasetId, runId, supersededTags, finalTags) {
   const base = `dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)}`;
   if (supersededTags.length && supersededTags.length <= finalTags.length) {
@@ -515,6 +561,102 @@ function sizeQuery(query) {
 }
 var DS_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[A-Za-z0-9_*-]+)`;
 var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+dataset\s*=\s*${DS_VALUE})+\s*\)`, "i");
+var unquote = (v) => v.startsWith('"') ? JSON.parse(v) : v;
+function datasetsInQuery(query) {
+  const group = query.match(DS_GROUP)?.[0];
+  if (group)
+    return [...group.matchAll(new RegExp(String.raw`dataset\s*=\s*${DS_VALUE}`, "gi"))].map((m) => unquote(m[1]));
+  const one = query.match(new RegExp(String.raw`\bdataset\s*=\s*${DS_VALUE}`, "i"));
+  return one ? [unquote(one[1])] : [];
+}
+
+// shared/httpProvider.ts
+function readProvider(raw) {
+  const o = raw;
+  if (!o || typeof o.id !== "string")
+    return void 0;
+  const eps = Array.isArray(o.availableEndpoints) ? o.availableEndpoints : [];
+  return {
+    id: o.id,
+    endpoints: eps.filter((e) => !!e && typeof e === "object").map((e) => ({
+      name: String(e.name ?? ""),
+      url: typeof e.url === "string" ? e.url : void 0,
+      method: typeof e.method === "string" ? e.method : void 0,
+      body: typeof e.body === "string" ? e.body : void 0,
+      dataField: typeof e.dataField === "string" ? e.dataField : void 0,
+      headers: Array.isArray(e.headers) ? e.headers : void 0
+    }))
+  };
+}
+var START = /start|from|since|after|begin|earliest|^min/i;
+var END = /end|^to$|_to$|To$|until|before|latest|^max|stop/;
+var TIMEISH = /time|date|start|end|from|^to$|_to$|To$|until|since|after|before|earliest|latest|period|epoch|^ts$|day/i;
+function classify(name) {
+  const reserved = /^(earliest|latest)$/i.test(name);
+  if (!TIMEISH.test(name))
+    return { name, ...reserved ? { reserved } : {} };
+  const end = END.test(name) && !START.test(name);
+  const start = START.test(name);
+  const time = end ? "end" : start ? "start" : void 0;
+  return { name, ...time ? { time } : {}, ...reserved ? { reserved } : {} };
+}
+function endpointParams(p, enabled) {
+  const eps = enabled?.length ? p.endpoints.filter((e) => enabled.includes(e.name)) : p.endpoints;
+  const text = eps.flatMap((e) => [e.url, e.body, e.dataField, ...(e.headers ?? []).map((h) => h.value)]).filter(Boolean).join("\n");
+  const names = [...new Set([...text.matchAll(/\$\{\s*([A-Za-z_][\w.]*)\s*\}/g)].map((m) => m[1]))];
+  return names.map(classify);
+}
+function setsParam(query, name) {
+  const n2 = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^\\w.])${n2}\\s*==?\\s*\\S`).test(query);
+}
+function withTimeArgs(query, datasetId, params) {
+  const args = params.map((p) => `${p.name}='{{${p.time === "end" ? "latest" : "earliest"}}}'`).join(" ");
+  if (!args)
+    return query;
+  const term = new RegExp(String.raw`\bdataset\s*=\s*(${kqlString(datasetId).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|${datasetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\b)`, "i");
+  const m = query.match(term);
+  if (!m || m.index === void 0)
+    return `${query.trim()} ${args}`;
+  const at = m.index + m[0].length;
+  return `${query.slice(0, at)} ${args}${query.slice(at)}`;
+}
+function providerAdvice(query, ds, p) {
+  const params = endpointParams(p, ds.enabledEndpoints);
+  const missing = params.filter((x) => !x.reserved && !setsParam(query, x.name)).map((x) => x.name);
+  const time = params.filter((x) => x.time && !x.reserved);
+  const reserved = params.filter((x) => x.reserved).map((x) => `\${${x.name}}`);
+  const takes = params.length ? `Its endpoint takes ${params.map((x) => `${x.name}${x.time ? ` (${x.time} time)` : ""}`).join(", ")}.` : "Its endpoint takes no arguments, so no time range either:";
+  const head = `${ds.id} is a Generic HTTP API dataset (provider ${p.id}). ${takes}`;
+  if (reserved.length) {
+    return { level: "warning", params, missing, message: `${head} It uses ${reserved.join(" and ")}, which Cribl refuses for a provider ("must be set to exact values by Provider"). Rename them in the provider, for example \${startTime} and \${endTime}, then pass them with {{earliest}} and {{latest}}.` };
+  }
+  if (!time.length) {
+    return {
+      level: "warning",
+      params,
+      missing,
+      message: `${head}${params.length ? " None of them is a time range, so" : ""} every chunk calls the API the same way and gets the same events. Events without a time of their own are stamped with their chunk's end, so each chunk delivers another copy. Use one chunk for the whole range, or add time parameters to the provider.${missing.length ? ` The query doesn't set ${missing.join(", ")}.` : ""}`
+    };
+  }
+  const missingTime = time.filter((x) => missing.includes(x.name));
+  if (missingTime.length) {
+    const fix = withTimeArgs(query, ds.id, missingTime);
+    return {
+      level: "warning",
+      params,
+      missing,
+      fix,
+      message: `${head} The query doesn't pass ${missingTime.map((x) => x.name).join(" and ")}, so every chunk asks the API for the same range: events without a time of their own come back once per chunk, and events with one are dropped outside each window. Pass ${missingTime.map((x) => `${x.name}='{{${x.time === "end" ? "latest" : "earliest"}}}'`).join(" ")}, or compute them with earliestTime() and latestTime().${missing.length > missingTime.length ? ` It also doesn't set ${missing.filter((m) => !missingTime.some((t2) => t2.name === m)).join(", ")}.` : ""}`
+    };
+  }
+  return {
+    level: missing.length ? "warning" : "info",
+    params,
+    missing,
+    message: `${head} The query passes the time range (${time.map((x) => x.name).join(", ")}), so each chunk asks for its own window.${missing.length ? ` It doesn't set ${missing.join(", ")}; the request may fail or return everything.` : ""}`
+  };
+}
 
 // shared/billy.ts
 function agentRequest(messages, sessionId, turnId) {
@@ -1411,9 +1553,20 @@ var CriblApi = class {
         intelligenceEnabled: typeof d.intelligenceEnabled === "boolean" ? d.intelligenceEnabled : void 0,
         engine: typeof d.engine === "string" ? d.engine : void 0,
         path: typeof d.path === "string" && d.path ? d.path : void 0,
-        bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0
+        bucket: typeof d.bucket === "string" && d.bucket ? d.bucket : void 0,
+        enabledEndpoints: Array.isArray(d.enabledEndpoints) ? d.enabledEndpoints.map(String) : void 0
       };
     }).sort((a, b) => a.id.localeCompare(b.id));
+  }
+  /** A Generic HTTP API provider's endpoints (shared/httpProvider.ts), or undefined if Cribl has none by that id. */
+  async httpProvider(id) {
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/dataset-providers/${encodeURIComponent(id)}`);
+    if (res.status === 404)
+      return void 0;
+    if (!res.ok)
+      return toError(res);
+    const body = await res.json();
+    return readProvider(body?.items?.[0] ?? body);
   }
   /** Deletes a Search (Lakehouse) dataset with all of its data. Cannot be undone. */
   async deleteSearchDataset(id) {
@@ -2364,8 +2517,17 @@ function rowLimitApplies(config) {
     return config.export?.kind === "search" && !!config.export.tee;
   return false;
 }
+function sourceCapped(config, count) {
+  const lim = config.sourceLimit;
+  return !!lim && lim > 0 && count !== void 0 && count >= lim;
+}
 function keptResultsCapCount(config) {
   return config.delivery === "export" && config.export?.kind === "lake" && !!config.export.tee;
+}
+function retrySafe(run) {
+  if (!writesAsItRuns(run.config.delivery))
+    return true;
+  return run.config.delivery === "export" && !!run.config.export?.tag;
 }
 
 // shared/engine/core.ts
@@ -2396,6 +2558,7 @@ function resetChunk(c) {
     "sentCount",
     "droppedCount",
     "maybeTruncated",
+    "sourceCapped",
     "countIsMinimum",
     "error",
     "startedAt",
@@ -2497,6 +2660,16 @@ function validateRun(run) {
       state: truncated.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
       detail: truncated.length ? `${n(truncated.length)} ${truncated.length === 1 ? "chunk" : "chunks"} returned ${n(run.config.rowLimit)} events or more and may be incomplete. Re-run with a smaller chunk size${run.config.delivery === "direct" || run.config.delivery === "export" ? "" : " or turn on auto-split"}.` : counted.length < leaves.length ? `Cribl did not report a count for ${n(leaves.length - counted.length)} ${leaves.length - counted.length === 1 ? "chunk" : "chunks"}.` : `All counts are under ${n(run.config.rowLimit)}${splits ? ` (${n(splits)} ${splits === 1 ? "chunk was" : "chunks were"} split automatically)` : ""}.`
     });
+  if (run.config.sourceLimit) {
+    const capped = leaves.filter((c) => c.sourceCapped);
+    const lim = n(run.config.sourceLimit);
+    checks.push({
+      id: "source-limit",
+      label: "No chunk reached the data source's limit",
+      state: capped.length ? "fail" : counted.length < leaves.length ? "unknown" : "pass",
+      detail: capped.length ? `${n(capped.length)} ${capped.length === 1 ? "chunk" : "chunks"} returned ${lim} events, the API's limit per request, so the API probably cut ${capped.length === 1 ? "it" : "them"} off. ${retrySafe(run) ? "They are already at the minimum chunk size: narrow the query." : "Re-run them with smaller chunks (this delivery may send duplicates for the part already sent)."}` : counted.length < leaves.length ? `Not every chunk has a count yet.` : `Every chunk returned fewer than ${lim} events. Only what the query kept is counted, so a filter after the dataset can hide a cut-off call.`
+    });
+  }
   if (run.config.delivery === "direct") {
     const dropped = leaves.reduce((s, c) => s + (c.droppedCount ?? 0), 0);
     const sent = leaves.reduce((s, c) => s + (c.sentCount ?? 0), 0);
@@ -2591,7 +2764,9 @@ function chunkVerdicts(run) {
     if (c.status !== "completed") {
       (finished ? review : missing).push(finished ? `Did not complete (${c.status}).` : "Not finished yet.");
     } else {
-      if (c.maybeTruncated)
+      if (c.sourceCapped)
+        review.push(`Reached the data source's limit per request (${n(run.config.sourceLimit ?? 0)}), so the API probably cut it off.`);
+      else if (c.maybeTruncated)
         review.push(`Reached the row limit (${n(run.config.rowLimit)}), so it may be incomplete.`);
       if (c.droppedCount)
         review.push(`${n(c.droppedCount)} events dropped by ${d === "export" ? "export" : "send"}.`);
@@ -3656,7 +3831,12 @@ async function refreshCounts(run, deps2) {
       continue;
     }
     const atLimit = run.config.rowLimit > 0 && c.eventCount !== void 0 && c.eventCount >= run.config.rowLimit;
-    c.maybeTruncated = atLimit && rowLimitApplies(run.config);
+    const bySource = sourceCapped(run.config, c.eventCount);
+    c.maybeTruncated = atLimit && rowLimitApplies(run.config) || bySource;
+    if (bySource)
+      c.sourceCapped = true;
+    else
+      delete c.sourceCapped;
     if (atLimit && keptResultsCapCount(run.config))
       c.countIsMinimum = true;
     updated++;
@@ -4284,6 +4464,9 @@ function suggestChunking(input) {
   const retryEvents = input.retryEvents ?? RETRY_EVENTS;
   if (counted && rowBound && input.rowLimit > 0)
     limits.push({ by: "rows", seconds: input.rowLimit * rowShare / (rate * peak) });
+  const srcLimit = input.sourceLimit && input.sourceLimit > 0 ? input.sourceLimit : 0;
+  if (counted && srcLimit)
+    limits.push({ by: "source", seconds: srcLimit * rowShare / (rate * peak) });
   if (counted && retryEvents > 0)
     limits.push({ by: "retry", seconds: retryEvents / (rate * peak) });
   if (cost)
@@ -4303,20 +4486,22 @@ function suggestChunking(input) {
     pick = NICE_SIZES[NICE_SIZES.indexOf(pick) - 1];
   let problem;
   if (ideal < NICE_SIZES[0].seconds) {
-    if (tightest.by === "rows") {
+    if (tightest.by === "source") {
+      problem = `Even 1-minute chunks would average about ${Math.round(rate * 60).toLocaleString()} events, more than the data source's ${srcLimit.toLocaleString()} per request allows. Narrow the query so the API returns less per call.`;
+    } else if (tightest.by === "rows") {
       problem = `Even 1-minute chunks would average about ${Math.round(rate * 60).toLocaleString()} events, more than the ${input.rowLimit.toLocaleString()}-row limit allows. Summarize the data, or export it to a dataset instead of keeping the results in Search.`;
     } else if (tightest.by === "timeout") {
       problem = `Even 1-minute chunks would take about ${fmtDur(60 * cost)} to search, close to the ${fmtDur(input.timeoutSeconds)} chunk timeout. Narrow the query or raise "Cancel a chunk after".`;
     }
   }
-  const ceiling = Math.min(...limits.filter((l) => l.by === "rows" || l.by === "timeout").map((l) => l.seconds), Infinity);
+  const ceiling = Math.min(...limits.filter((l) => l.by === "rows" || l.by === "source" || l.by === "timeout").map((l) => l.seconds), Infinity);
   let chunks = countChunks(input.earliest, input.latest, pick.seconds);
   let neededChunks;
   if (chunks > input.maxChunks) {
     neededChunks = chunks;
     while (chunks > input.maxChunks && pick !== NICE_SIZES[NICE_SIZES.length - 1]) {
       const next = NICE_SIZES[NICE_SIZES.indexOf(pick) + 1];
-      if (limits.some((l) => l.by === "timeout") && next.seconds > ceiling)
+      if (limits.some((l) => l.by === "timeout" || l.by === "source") && next.seconds > ceiling)
         break;
       pick = next;
       chunks = countChunks(input.earliest, input.latest, pick.seconds);
@@ -4327,7 +4512,7 @@ function suggestChunking(input) {
   let partitionNote;
   const part = input.partitionSeconds;
   if (part && pick.seconds < part && range >= part) {
-    const blocker = limits.find((l) => (l.by === "rows" || l.by === "timeout") && l.seconds < part);
+    const blocker = limits.find((l) => (l.by === "rows" || l.by === "source" || l.by === "timeout") && l.seconds < part);
     const whole = NICE_SIZES.find((s) => s.seconds === part);
     if (!blocker && whole && countChunks(input.earliest, input.latest, whole.seconds) <= input.maxChunks) {
       pick = whole;
@@ -4353,6 +4538,8 @@ function suggestChunking(input) {
     parts.push(`No events matched, so ${label} chunks keep the run short.`);
   if (limitedBy === "rows")
     parts.push(`That keeps each chunk at ${rowShare === 0.5 ? "half" : `${Math.round(rowShare * 100)}% of`} the ${input.rowLimit.toLocaleString()}-row limit${peak > 1.2 ? `, allowing for busy periods ${peak.toFixed(1)}\xD7 the average` : ""}.`);
+  if (limitedBy === "source")
+    parts.push(`That keeps each chunk at ${rowShare === 0.5 ? "half" : `${Math.round(rowShare * 100)}% of`} the data source's ${srcLimit.toLocaleString()} events per request${peak > 1.2 ? `, allowing for busy periods ${peak.toFixed(1)}\xD7 the average` : ""}, so the API doesn't cut chunks off.`);
   if (limitedBy === "retry")
     parts.push(`That keeps the busiest chunk under about ${retryEvents.toLocaleString()} events, so a failed chunk redoes at most that much${rowBound && input.rowLimit > retryEvents ? `, even though the ${input.rowLimit.toLocaleString()} results limit would allow bigger chunks` : ""}.`);
   if (limitedBy === "time")
@@ -4534,6 +4721,64 @@ function approachAdvice(input) {
     });
   }
   return out;
+}
+
+// shared/datasetKinds.ts
+var KIND_BY_TYPE = {
+  cribl_search: "Lakehouse",
+  cribl_local: "Lakehouse",
+  cribl_lake: "Cribl Lake",
+  s3: "Amazon S3",
+  amazon_security_lake: "Amazon Security Lake",
+  azure_blob: "Azure Blob Storage",
+  gcs: "Google Cloud Storage",
+  api_http: "Generic HTTP API",
+  api_aws: "AWS API",
+  api_azure_data_explorer: "Azure Data Explorer",
+  api_msgraph: "Microsoft Graph API",
+  api_gcp: "Google Cloud API",
+  api_google_workspace: "Google Workspace API",
+  api_okta: "Okta API",
+  api_zoom: "Zoom API",
+  api_tailscale: "Tailscale API",
+  api_opensearch: "OpenSearch",
+  api_elasticsearch: "Elasticsearch",
+  snowflake: "Snowflake",
+  clickhouse: "ClickHouse",
+  prometheus: "Prometheus",
+  cribl_edge: "Cribl Edge",
+  cribl_leader: "Cribl Leader",
+  cribl_meta: "Cribl metadata"
+};
+var WORDS = { api: "API", aws: "AWS", gcp: "GCP", gcs: "GCS", http: "HTTP", s3: "S3" };
+function fromType(type) {
+  const parts = type.split(/[_-]+/).filter(Boolean);
+  const api = parts[0]?.toLowerCase() === "api";
+  const words = (api ? parts.slice(1) : parts).map((w) => WORDS[w.toLowerCase()] ?? w.charAt(0).toUpperCase() + w.slice(1));
+  return [...words, ...api ? ["API"] : []].join(" ") || type;
+}
+function datasetKind(d) {
+  if (d.lakehouse)
+    return "Lakehouse";
+  const t2 = (d.type ?? "").trim().toLowerCase();
+  if (!t2)
+    return "Federated";
+  return KIND_BY_TYPE[t2] ?? fromType(t2);
+}
+
+// shared/agent/httpCheck.ts
+async function httpDatasets(ctx, query) {
+  const ids = datasetsInQuery(query);
+  if (!ids.length)
+    return [];
+  const all = await ctx.api.searchDatasets().catch(() => []);
+  return ids.map((id) => all.find((d) => d.id === id)).filter((d) => d?.type === HTTP_DATASET_TYPE);
+}
+async function httpDatasetCheck(ctx, d, query) {
+  if (!d.provider)
+    return void 0;
+  const pv = await ctx.api.httpProvider(d.provider).catch(() => void 0);
+  return pv ? providerAdvice(query, d, pv) : void 0;
 }
 
 // shared/engineSizing.ts
@@ -4758,6 +5003,7 @@ function configFromSpec(spec, settings, opts) {
     tags: spec.tags?.length ? { field: DEFAULT_TAG_FIELD, templates: spec.tags, values: [] } : void 0,
     eventTime: spec.eventTimeField?.trim() ? { field: spec.eventTimeField.trim(), unit: spec.eventTimeUnit ?? "auto" } : void 0,
     maxResults: spec.maxResults,
+    ...spec.sourceLimit && spec.sourceLimit > 0 ? { sourceLimit: Math.round(spec.sourceLimit) } : {},
     targetEvents: spec.chunk ? void 0 : spec.targetEvents,
     adaptive: spec.adaptive ?? true,
     stallMinutes: (spec.stallMinutes ?? DEFAULT_STALL_MINUTES) || void 0,
@@ -5223,7 +5469,10 @@ var OPS_TOOLS = [
         return fail("Can't read earliest/latest, or latest isn't after earliest.");
       const limit = int(args.limit, 20, 1, 50);
       const r = await ctx.api.runAndWait(query, Math.floor(from / 1e3), Math.floor(to / 1e3), limit, 6e4);
-      return ok({ query, removed: removed.length ? removed : void 0, from: ms2(from), to: ms2(to), rows: r.rows.slice(0, limit), total: r.total, note: UNTRUSTED });
+      const http = await httpDatasets(ctx, query).catch(() => []);
+      const checks = await Promise.all(http.map((d) => httpDatasetCheck(ctx, d, query)));
+      const httpAdvice = checks.filter((a) => a && a.level === "warning").map((a) => `${a.message}${a.fix ? ` Fixed query: ${a.fix}` : ""}`);
+      return ok({ query, removed: removed.length ? removed : void 0, from: ms2(from), to: ms2(to), rows: r.rows.slice(0, limit), total: r.total, ...httpAdvice.length ? { httpAdvice } : {}, note: UNTRUSTED });
     }
   },
   {
@@ -5452,6 +5701,7 @@ var SPEC_SCHEMA = {
     autoSend: { type: "boolean", description: "lake: send without waiting for send_cache." },
     rowLimit: { type: "number" },
     maxResults: { type: "number", description: "set max_results_per_search for each chunk." },
+    sourceLimit: { type: "number", description: "Generic HTTP API sources only: most events the API returns per call when it cannot page (Exabeam Search API: 3000). Chunks are sized under it; a chunk returning that many is marked cut off." },
     retries: { type: "number" },
     timeoutMinutes: { type: "number" },
     adaptive: { type: "boolean", description: "Split unstarted chunks that look too big. Default true." },
@@ -5527,9 +5777,19 @@ async function estimateRange(ctx, query, earliest, latest) {
   return { est, note: sampled ? `Estimated from ${samples.length} sample windows${errors.length ? `; ${errors.length} failed` : ""}.` : "Counted over the whole range." };
 }
 async function planRun(ctx, args) {
-  const spec = args.spec;
+  let spec = args.spec;
   if (!spec || typeof spec !== "object" || typeof spec.query !== "string")
     return fail("Give spec with at least query and earliest.");
+  const http = await httpDatasets(ctx, spec.query);
+  let timeArgsAdded;
+  for (const d of http) {
+    const a = await httpDatasetCheck(ctx, d, spec.query);
+    if (!a?.fix)
+      continue;
+    spec = { ...spec, query: a.fix };
+    const added = a.params.filter((x) => x.time && !x.reserved && a.missing.includes(x.name)).map((x) => `${x.name}='{{${x.time === "end" ? "latest" : "earliest"}}}'`);
+    timeArgsAdded = `${timeArgsAdded ? `${timeArgsAdded} ` : ""}${added.join(" ")}`;
+  }
   const settings = await ctx.store.settings();
   const nowSec = Math.floor(nowMs(ctx) / 1e3);
   const earliest = parseTime(spec.earliest, nowSec);
@@ -5549,6 +5809,7 @@ async function planRun(ctx, args) {
   }
   const writes = delivery !== "search";
   const exportKind = delivery === "export-lake" ? "lake" : delivery === "export-search" ? "search" : void 0;
+  const sourceLimit = http.length && spec.sourceLimit && spec.sourceLimit > 0 ? spec.sourceLimit : void 0;
   let recommendation;
   let size = parseChunk(spec.chunk);
   if (!size && earliest !== void 0 && latest !== void 0 && latest > earliest) {
@@ -5569,9 +5830,10 @@ async function planRun(ctx, args) {
         estimatedEvents: est?.events,
         rowBound: rowLimitApplies({ delivery: exportKind ? "export" : delivery === "direct" || delivery === "lake" ? delivery : "search", export: exportKind ? { kind: exportKind, datasetId: "", tag: false, tee: spec.tee ?? true } : void 0 }),
         peakFactor: est?.peak,
-        searchCost: est?.cost,
+        searchCost: http.length ? void 0 : est?.cost,
         writeFactor: writes ? DEFAULT_WRITE_FACTOR : 1,
-        timeoutSeconds: (spec.timeoutMinutes ?? settings.jobTimeoutMinutes) * 60
+        timeoutSeconds: (spec.timeoutMinutes ?? settings.jobTimeoutMinutes) * 60,
+        ...sourceLimit ? { sourceLimit } : {}
       });
       if (rec) {
         size = rec;
@@ -5580,8 +5842,8 @@ async function planRun(ctx, args) {
     }
   }
   const runId = newRunId(nowMs(ctx));
-  const built = configFromSpec(spec, settings, { runId, nowSec, size });
-  return assessPlan(ctx, settings, {
+  const built = configFromSpec({ ...spec, sourceLimit }, settings, { runId, nowSec, size });
+  const plan = await assessPlan(ctx, settings, {
     spec: { ...spec, chunk: spec.chunk ?? (size ? compactChunk(size.seconds) : void 0) },
     config: built.config,
     errors: built.errors,
@@ -5590,6 +5852,19 @@ async function planRun(ctx, args) {
     recommendation,
     range: { earliest: earliest ?? 0, latest: latest ?? 0 }
   });
+  if (http.length) {
+    const q = spec.query;
+    if (timeArgsAdded)
+      plan.warnings.push(`Added the API's time arguments to the query (${timeArgsAdded}), so each chunk asks for its own window. Tell the user, and use this query: ${q}`);
+    const checks = await Promise.all(http.map((d) => httpDatasetCheck(ctx, d, q)));
+    const a = checks.find(Boolean) ?? httpTimeAdvice(q, http);
+    if (a?.fix)
+      plan.warnings.push(`${a.message} Use this query instead (ask the user first): ${a.fix}`);
+    else if (a)
+      plan.warnings.push(a.message);
+    plan.warnings.push(sourceLimit ? `Chunks are sized so the busiest stays at half of the API's ${num2(sourceLimit)} events per request; a chunk that returns ${num2(sourceLimit)} is marked as cut off by the API${built.config && retrySafe({ config: built.config }) ? " and split" : ""}.` : `${http.map((d) => d.id).join(", ")} ${http.length > 1 ? "are Generic HTTP API datasets" : "is a Generic HTTP API dataset"}. If the API returns at most N events per call and can't page (Exabeam's Search API: 3,000), give spec.sourceLimit so chunks stay under it; otherwise the API silently cuts chunks off. Search time isn't estimated for HTTP APIs.`);
+  }
+  return plan;
 }
 async function assessPlan(ctx, settings, p) {
   const { config, est, estimateNote, recommendation } = p;
@@ -6039,15 +6314,37 @@ var AGENT_TOOLS = [
   {
     name: "list_datasets",
     title: "List Search datasets",
-    description: "Cribl Search datasets, with which are Lakehouse (export-search targets) and which are Lake/S3 (can be migrated to Lakehouse).",
+    description: "Cribl Search datasets with their kind (Lakehouse, Cribl Lake, Amazon S3, Generic HTTP API, Snowflake\u2026), provider, which are Lakehouse (export-search targets) and which are Lake/S3 (can be migrated to Lakehouse).",
     readOnly: true,
     inputSchema: { type: "object", properties: {} },
     async run(ctx) {
       const ds = await ctx.api.searchDatasets();
       return ok(ds.map((d) => {
         const p = partitionAdvice(d);
-        return { id: d.id, type: d.type, provider: d.provider, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
+        return { id: d.id, kind: datasetKind(d), type: d.type, provider: d.provider, ...d.type === HTTP_DATASET_TYPE ? { http: "Generic HTTP API: call check_http_dataset with the query before answering or planning (its provider may take no time range, so every chunk would return the same events). Pass the time range as arguments ({{earliest}}/{{latest}} or earliestTime()), and set spec.sourceLimit if the API caps events per call." } : {}, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
       }));
+    }
+  },
+  {
+    name: "check_http_dataset",
+    title: "Check a Generic HTTP API dataset",
+    description: "For a Generic HTTP API dataset: the arguments its provider endpoint takes (which are time start/end), and whether a query passes them. Without its time arguments every chunk fetches the same events. Returns a fixed query when it can.",
+    readOnly: true,
+    inputSchema: { type: "object", required: ["datasetId"], properties: { datasetId: { type: "string" }, query: { type: "string", description: 'The query to check; default dataset="<id>".' } } },
+    async run(ctx, args) {
+      const id = str2(args.datasetId);
+      if (!id)
+        return fail("Give datasetId.");
+      const d = (await ctx.api.searchDatasets()).find((x) => x.id === id);
+      if (!d)
+        return fail(`No dataset ${id}.`);
+      if (d.type !== HTTP_DATASET_TYPE)
+        return ok({ datasetId: id, kind: datasetKind(d), http: false, note: "Not a Generic HTTP API dataset: the chunk time range applies by itself." });
+      const query = str2(args.query) ?? `dataset=${JSON.stringify(id)}`;
+      const a = await httpDatasetCheck(ctx, d, query);
+      if (!a)
+        return ok({ datasetId: id, provider: d.provider, http: true, note: "Could not read the provider; pass its time arguments with {{earliest}}/{{latest}} or earliestTime()/latestTime()." });
+      return ok({ datasetId: id, provider: d.provider, params: a.params, missing: a.missing, level: a.level, advice: a.message, ...a.fix ? { fixedQuery: a.fix } : {} });
     }
   },
   {
