@@ -139,12 +139,12 @@ var isTrue = (v) => v === true || v === 1 || v === "1" || String(v).toLowerCase(
 function splunkProblems(s, opts = {}) {
   const out = [];
   if (!s.spl.trim())
-    out.push("Migrate from Splunk: enter the SPL (for example index=fw sourcetype=pan:traffic).");
+    out.push("Migrate from Splunk: choose what to copy (one or more indexes, or your own Splunk search).");
   if (/\b(earliest|latest)\s*=/i.test(s.spl))
     out.push("Migrate from Splunk: take earliest= and latest= out of the SPL. Each chunk passes its own window.");
   if (!s.dataset)
-    out.push(s.mode === "paged" ? "Migrate from Splunk: choose the dataset that creates the search job." : "Migrate from Splunk: choose the Splunk dataset.");
-  if (s.mode === "paged") {
+    out.push("Migrate from Splunk: connect to Splunk (or, under Advanced, choose your own Splunk datasets).");
+  if (s.mode === "paged" && s.dataset) {
     if (!s.resultsDataset)
       out.push("Migrate from Splunk: choose the dataset that reads the job's results.");
     if (opts.verifyCounts && !s.statusDataset)
@@ -1573,6 +1573,33 @@ var CriblApi = class {
       return toError(res);
     const body = await res.json();
     return readProvider(body?.items?.[0] ?? body);
+  }
+  /**
+   * Creates a Generic HTTP API provider (Connect to Splunk, shared/splunkSetup.ts), or updates it when
+   * `update` is set (PATCH takes a partial provider). Only the app's own provider ids are written.
+   */
+  async saveHttpProvider(body, update) {
+    if (!body.id.startsWith("search_splitter_"))
+      throw new Error(`Refusing to write provider ${body.id}: the app only writes its own (search_splitter_*).`);
+    const path = `/m/${SEARCH_GROUP}/search/dataset-providers${update ? `/${encodeURIComponent(body.id)}` : ""}`;
+    const res = await this.call(path, { method: update ? "PATCH" : "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok)
+      return toError(res);
+  }
+  /** Creates a Generic HTTP API dataset on a provider. Returns false if it already exists. */
+  async createHttpDataset(body) {
+    if (!body.id.startsWith("search_splitter_"))
+      throw new Error(`Refusing to create dataset ${body.id}: the app only creates its own (search_splitter_*).`);
+    const res = await this.call(`/m/${SEARCH_GROUP}/search/datasets`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (res.status === 409)
+      return false;
+    if (!res.ok) {
+      const text = await res.clone().text().catch(() => "");
+      if (res.status === 400 && /already exists/i.test(text))
+        return false;
+      return toError(res);
+    }
+    return true;
   }
   /** Deletes a Search (Lakehouse) dataset with all of its data. Cannot be undone. */
   async deleteSearchDataset(id) {
