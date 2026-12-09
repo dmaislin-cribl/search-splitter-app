@@ -42,6 +42,479 @@ function assertAppId(id, what, action = "change") {
     throw new Error(`Refusing to ${action} ${what} ${String(id)}: the app only ${action}s its own (${APP_PREFIX}*).`);
 }
 
+// shared/historySource.ts
+var HISTORY_MAX_JOBS = 5e3;
+var cleanId = (id) => id.replace(/["\\\s]/g, "");
+function isJobId(id) {
+  return /^\d{10,}\.[A-Za-z0-9]+$/.test(id.trim());
+}
+function isHistoryRun(config) {
+  return config.source?.kind === "history";
+}
+function historyQuery(jobId) {
+  return `dataset="$vt_results" jobId="${cleanId(jobId)}"`;
+}
+function chunkSourceQuery(config, chunk) {
+  if (!isHistoryRun(config))
+    return config.query;
+  if (!chunk?.sourceJobId)
+    throw new Error("A history run chunk needs the search job it reads.");
+  return historyQuery(chunk.sourceJobId);
+}
+function historyChunks(source) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const j of source.jobs) {
+    const id = cleanId(j.jobId);
+    if (!id || seen.has(id))
+      continue;
+    seen.add(id);
+    out.push({ id: `h${out.length + 1}`, earliest: j.earliest, latest: Math.max(j.latest, j.earliest + 1), status: "pending", attempts: 0, sourceJobId: id });
+  }
+  return out;
+}
+function validateHistory(config) {
+  if (!isHistoryRun(config))
+    return [];
+  const out = [];
+  const jobs = config.source.jobs;
+  if (!jobs.length)
+    out.push("Pick at least one search from Search history.");
+  if (jobs.length > HISTORY_MAX_JOBS)
+    out.push(`A history run takes at most ${HISTORY_MAX_JOBS.toLocaleString("en-US")} searches; pick fewer or start more than one run.`);
+  const bad = jobs.filter((j) => !isJobId(j.jobId));
+  if (bad.length)
+    out.push(`These don't look like Cribl Search job ids: ${bad.slice(0, 5).map((j) => j.jobId).join(", ")}${bad.length > 5 ? ", \u2026" : ""}.`);
+  if (config.delivery === "search")
+    out.push("Sending history results needs a destination: Direct to Stream, Lake cache, Export to Lake or Export to Lakehouse. The results are already in Search history.");
+  return out;
+}
+
+// shared/types.ts
+var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", "xlarge", "2xlarge"];
+var DEFAULT_SETTINGS = {
+  engine: "auto",
+  defaultConcurrency: 2,
+  maxConcurrency: 8,
+  retries: 2,
+  pollIntervalSeconds: 3,
+  backendPollSeconds: 10,
+  jobTimeoutMinutes: 60,
+  defaultRowLimit: 5e4,
+  defaultTimeZone: "local",
+  lakeId: "default",
+  cacheRetentionDays: 7,
+  exportClause: "export to lake {dataset}",
+  sendGroup: "default",
+  maxChunks: 1e3,
+  keepRuns: 100,
+  approvalBytes: 1e12,
+  approvalSearchHours: 24
+};
+
+// shared/tags.ts
+var MAX_TAGS = 20;
+var TAG_TOKENS = ["{YYmmddHH}", "{YYYYmmddHH}", "{YYYYmmdd}", "{run}"];
+var TAG_VALUE = /^[A-Za-z0-9_.:\-{}]{1,128}$/;
+function resolveTag(template, atMs, runId) {
+  const iso = new Date(atMs).toISOString();
+  const ymdh = iso.slice(0, 13).replace(/[-T]/g, "");
+  return template.replace(/\{YYYYmmddHH\}/g, ymdh).replace(/\{YYmmddHH\}/g, ymdh.slice(2)).replace(/\{YYYYmmdd\}/g, ymdh.slice(0, 8)).replace(/\{run\}/g, runId);
+}
+function resolveTags(tags, atMs, runId) {
+  return { ...tags, values: [...new Set(tags.templates.map((t) => resolveTag(t.trim(), atMs, runId)).filter(Boolean))] };
+}
+function validateTags(tags) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tags.field))
+    return `"${tags.field}" is not a valid field name for tags. Use letters, digits and underscores.`;
+  if (["_time", "_raw", "sc_run", "sc_try"].includes(tags.field))
+    return `"${tags.field}" can't hold tags; choose another field name.`;
+  if (tags.templates.length > MAX_TAGS)
+    return `Use at most ${MAX_TAGS} tags.`;
+  const bad = tags.templates.find((t) => !TAG_VALUE.test(t.trim()));
+  if (bad !== void 0)
+    return `Tag "${bad}" can contain only letters, digits, _ . : - and tokens such as {YYmmddHH}, up to 128 characters.`;
+  const token = tags.templates.flatMap((t) => t.match(/\{[^}]*\}/g) ?? []).find((t) => !TAG_TOKENS.includes(t));
+  if (token)
+    return `Unknown token ${token}. Use ${TAG_TOKENS.join(", ")}.`;
+  return void 0;
+}
+function tagsStage(tags) {
+  const values = tags?.values ?? [];
+  if (!tags || !values.length)
+    return void 0;
+  return `extend ${tags.field}=pack_array(${values.map((v) => JSON.stringify(v)).join(", ")})`;
+}
+
+// shared/query.ts
+var ENGINE_ID = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+var CUSTOM_URL_GROUP = "__url__";
+var IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+var GROUP_ID = /^[A-Za-z0-9_.-]+$/;
+var DATASET_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,511}$/;
+var RESERVED_FIELDS = ["_time", "sc_run", "sc_try", "sc_route"];
+var MARKER_FIELD = "sc_route";
+function markerFor(runId, key) {
+  return `${runId}_${key}`;
+}
+function shortHash(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+function sharedRouteKey(group, outputs, pipeline) {
+  const via = pipeline && pipeline !== "passthru" ? `|${pipeline}` : "";
+  return `shared_${shortHash(`${group || "default"}|${[...outputs].sort().join(",")}${via}`)}`;
+}
+function targetMarker(target, runId, key) {
+  const r = target.routing;
+  return r?.mode === "route" && r.reuse ? sharedRouteKey(target.group, r.outputs, r.pipeline) : markerFor(runId, key);
+}
+function markerStage(target, runId, key) {
+  return target.routing ? ` | extend ${MARKER_FIELD}=${kqlString(targetMarker(target, runId, key))}` : "";
+}
+var kqlString = (value) => JSON.stringify(value);
+function trimTrailingPipe(query) {
+  return query.trim().replace(/\|\s*$/, "").trim();
+}
+function trimLeadingPipe(clause) {
+  return clause.trim().replace(/^\|\s*/, "").trim();
+}
+function endsWithSend(query) {
+  return /\|\s*send\b[^|]*$/i.test(query);
+}
+var TIME_TOKEN = /\{\{\s*(earliest|latest)\s*(?::\s*(iso|ms|epoch|epoch_ms|date)\s*)?\}\}/gi;
+var ANY_TOKEN = /\{\{\s*(earliest|latest)\b[^}]*\}\}/i;
+function hasTimeTokens(query) {
+  return ANY_TOKEN.test(query);
+}
+function searchTimeSeconds(t, nowMs = Date.now()) {
+  if (typeof t === "number")
+    return t;
+  const s = t.trim();
+  if (/^now$/i.test(s))
+    return Math.floor(nowMs / 1e3);
+  if (/^-?\d+(\.\d+)?$/.test(s))
+    return Number(s);
+  const rel = s.match(/^-(\d+)\s*(s|m|h|d|w)$/i);
+  if (rel)
+    return Math.floor(nowMs / 1e3) - Number(rel[1]) * { s: 1, m: 60, h: 3600, d: 86400, w: 604800 }[rel[2].toLowerCase()];
+  const ms2 = Date.parse(s);
+  if (Number.isFinite(ms2))
+    return Math.floor(ms2 / 1e3);
+  throw new Error(`Can't fill {{earliest}} or {{latest}}: the time "${s}" isn't one the app reads. Use Unix seconds, ISO, now, or -24h.`);
+}
+function formatTime(sec, fmt) {
+  switch ((fmt ?? "iso").toLowerCase()) {
+    case "epoch":
+      return String(Math.floor(sec));
+    case "epoch_ms":
+      return String(Math.round(sec * 1e3));
+    case "ms":
+      return new Date(sec * 1e3).toISOString();
+    case "date":
+      return new Date(sec * 1e3).toISOString().slice(0, 10);
+    default:
+      return new Date(Math.floor(sec) * 1e3).toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+}
+function fillTimeTokens(query, earliest, latest, nowMs = Date.now()) {
+  if (!hasTimeTokens(query))
+    return query;
+  const e = searchTimeSeconds(earliest, nowMs);
+  const l = searchTimeSeconds(latest, nowMs);
+  const out = query.replace(TIME_TOKEN, (_m, which, fmt) => formatTime(which.toLowerCase() === "earliest" ? e : l, fmt));
+  const left = out.match(ANY_TOKEN);
+  if (left)
+    throw new Error(`Unknown time token ${left[0]}. Use {{earliest}}, {{latest}}, or add :ms, :epoch, :epoch_ms or :date.`);
+  return out;
+}
+function checkQuery(query, delivery) {
+  const q = query.trim();
+  const issues = [];
+  if (!q) {
+    issues.push({ level: "error", message: "Enter a KQL query." });
+    return issues;
+  }
+  if (/\b(earliest|latest)\s*=/i.test(q)) {
+    issues.push({
+      level: "warning",
+      message: "The query sets earliest or latest. Each chunk supplies its own time range, so remove these."
+    });
+  }
+  try {
+    fillTimeTokens(q, 0, 1);
+  } catch (e) {
+    issues.push({ level: "error", message: e.message });
+  }
+  if (endsWithSend(q) && delivery !== "search") {
+    issues.push({
+      level: "error",
+      message: "Remove the send operator from the query. The app adds it from the Delivery settings."
+    });
+  }
+  if (endsWithSend(q) && delivery === "search") {
+    issues.push({
+      level: "warning",
+      message: "This query sends data itself. Retried chunks can deliver events twice. Choose Direct to Stream or Lake cache instead."
+    });
+  }
+  if (/\|\s*export\b/i.test(q) && delivery === "export") {
+    issues.push({ level: "error", message: "Remove the export operator from the query. The app adds it from the Delivery settings." });
+  }
+  if (/\|\s*(export|limit|take)\b/i.test(q) && delivery === "lake") {
+    issues.push({ level: "warning", message: "The Lake cache adds its own export stage. Avoid export, limit or take in the query." });
+  }
+  return issues;
+}
+function validateExtraField(field) {
+  if (!IDENTIFIER.test(field.name))
+    return `"${field.name}" is not a valid field name. Use letters, digits and underscores.`;
+  if (RESERVED_FIELDS.includes(field.name))
+    return `"${field.name}" is reserved by the app.`;
+  return void 0;
+}
+var MAX_ROUTED_OUTPUTS = 10;
+function validateSendTarget(target) {
+  if (target.group === CUSTOM_URL_GROUP) {
+    const url = (target.url ?? "").trim();
+    if (!url)
+      return "Enter the ingest URL of your Cribl HTTP Source.";
+    if (!/^https?:\/\/[^\s"]+$/i.test(url))
+      return "Enter a full URL such as https://in.example.com:10200 (no spaces or quotes).";
+    if (target.routing?.mode === "route")
+      return `Routing to Destinations needs a Worker Group. With a custom URL, choose "I'll set up Stream myself".`;
+    return void 0;
+  }
+  if (target.group && target.group !== "default" && !GROUP_ID.test(target.group))
+    return "The Worker Group id contains invalid characters.";
+  const r = target.routing;
+  if (r?.mode === "route") {
+    if (!r.outputs.length)
+      return `Choose at least one Stream Destination or add a Cribl Lake dataset, or choose "I'll set up Stream myself".`;
+    if (r.outputs.length > MAX_ROUTED_OUTPUTS)
+      return `Choose at most ${MAX_ROUTED_OUTPUTS} Stream Destinations.`;
+    if (new Set(r.outputs).size !== r.outputs.length)
+      return "A Stream Destination is listed twice.";
+    if (r.outputs.some((o) => !/^[A-Za-z0-9_.:-]+$/.test(o)))
+      return "A Stream Destination id contains invalid characters.";
+    for (const l of r.lakeOutputs ?? []) {
+      if (!DATASET_ID.test(l.datasetId))
+        return `"${l.datasetId}" is not a valid Lake dataset name (letters, digits, _ and -).`;
+      if (!r.outputs.includes(lakeOutputId(l.datasetId)))
+        return `The Lake Destination for ${l.datasetId} is missing from the Destinations.`;
+      if (l.create && !(l.create.retentionDays >= 1 && l.create.retentionDays <= 3650))
+        return `Retention for the new Lake dataset ${l.datasetId} must be 1 to 3650 days.`;
+      const layoutErr = validateLakeLayout(l.create);
+      if (layoutErr)
+        return `${l.datasetId}: ${layoutErr}`;
+    }
+    if (new Set((r.lakeOutputs ?? []).map((l) => l.datasetId)).size !== (r.lakeOutputs ?? []).length)
+      return "The same Lake dataset is listed twice.";
+    if (!["remove", "disable", "keep"].includes(r.cleanup))
+      return "Choose what happens to the Route when the run ends.";
+    if (r.pipeline !== void 0 && !/^[A-Za-z0-9_.:-]{1,512}$/.test(r.pipeline))
+      return "The Pipeline id contains invalid characters.";
+  }
+  return void 0;
+}
+function validateLakeLayout(l) {
+  if (!l)
+    return void 0;
+  if (l.format !== void 0 && l.format !== "json" && l.format !== "parquet")
+    return "Choose Parquet or JSON for the new Lake dataset.";
+  const p = l.partitions ?? [];
+  if (p.length > 3)
+    return "A Lake dataset takes at most 3 Lake Partitions.";
+  if (new Set(p).size !== p.length)
+    return "A Lake Partition is listed twice.";
+  for (const f of p) {
+    if (!IDENTIFIER.test(f))
+      return `"${f}" is not a valid Lake Partition field. Use letters, digits and underscores.`;
+    if (f === "_time")
+      return "Lake datasets are already partitioned by _time; choose other fields as Lake Partitions.";
+  }
+  return void 0;
+}
+function validateExportTarget(t) {
+  if (!t.datasetId.trim())
+    return `Choose the ${t.kind === "lake" ? "Lake" : "Search"} dataset to export to.`;
+  if (!DATASET_ID.test(t.datasetId))
+    return "Dataset IDs can contain only letters, digits, underscores and hyphens.";
+  if (t.create?.suffix && t.datasetId.length > 501)
+    return "The dataset ID is too long to add the date and hour; shorten it to 501 characters or turn the suffix off.";
+  if (t.kind === "lake" && t.lakeId && !DATASET_ID.test(t.lakeId))
+    return "The Lake ID contains invalid characters.";
+  if (t.create && !(t.create.retentionDays >= 1))
+    return "Retention must be at least one day.";
+  if (t.create && t.kind === "lake") {
+    const err = validateLakeLayout(t.create);
+    if (err)
+      return err;
+  }
+  if (t.create && t.kind === "search") {
+    if (!t.create.engineId?.trim())
+      return "Choose the lakehouse engine for the new dataset, or create one.";
+    if (!ENGINE_ID.test(t.create.engineId))
+      return "Engine IDs start with a letter and contain only letters, digits and underscores.";
+    if (t.create.engineId === "main")
+      return "The engine ID main is reserved.";
+    if (t.create.newEngine && !ENGINE_SIZES.includes(t.create.newEngine.tierSize))
+      return "Choose a size for the new engine.";
+    if (t.create.retentionDays > 3650)
+      return "Search datasets keep data for at most 10 years (3650 days).";
+  }
+  if (t.create?.newEngine && t.kind !== "search")
+    return "Only Search dataset exports can create an engine.";
+  return void 0;
+}
+function exportClause(t) {
+  const err = validateExportTarget(t);
+  if (err)
+    throw new Error(err);
+  return `export to ${t.kind} ${t.datasetId}${t.tee ? " tee=true" : ""}`;
+}
+function sendClause(target) {
+  const tee = target.tee ? " tee=true" : "";
+  if (target.group === CUSTOM_URL_GROUP)
+    return `send${tee} ${kqlString((target.url ?? "").trim())}`;
+  if (!target.group || target.group === "default")
+    return `send${tee}`;
+  if (!GROUP_ID.test(target.group))
+    throw new Error(`Invalid Worker Group id: ${target.group}`);
+  return `send${tee} group=${target.group}`;
+}
+var EVENT_TIME_DIVISOR = { s: "1", ms: "1000", us: "1000000", ns: "1000000000" };
+function fieldRef(name) {
+  return `['${name}']`;
+}
+function validateEventTime(et) {
+  if (!IDENTIFIER.test(et.field))
+    return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
+  if (et.field === "_time")
+    return "Choose the field that holds the event\u2019s own time, not _time.";
+  if (!["auto", "s", "ms", "us", "ns"].includes(et.unit))
+    return "Choose the unit of the event time field.";
+  return void 0;
+}
+function eventTimeStage(et) {
+  const err = validateEventTime(et);
+  if (err)
+    throw new Error(err);
+  const v = `todouble(${fieldRef(et.field)})`;
+  const div = et.unit === "auto" ? `iff(${v} > 100000000000000000, 1000000000, iff(${v} > 100000000000000, 1000000, iff(${v} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit];
+  const value = div === "1" ? v : `${v} / ${div}`;
+  return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
+}
+function withExtraFields(query, fields, tags, eventTime) {
+  let q = query;
+  if (eventTime)
+    q = `${trimTrailingPipe(q)} | ${eventTimeStage(eventTime)}`;
+  if (fields.length) {
+    for (const f of fields) {
+      const err = validateExtraField(f);
+      if (err)
+        throw new Error(err);
+    }
+    q = `${trimTrailingPipe(q)} | extend ${fields.map((f) => `${f.name}=${kqlString(f.value)}`).join(", ")}`;
+  }
+  const t = tagsStage(tags);
+  if (t) {
+    const err = validateTags(tags);
+    if (err)
+      throw new Error(err);
+    q = `${trimTrailingPipe(q)} | ${t}`;
+  }
+  return q;
+}
+function resultsLimitPrefix(maxResults) {
+  if (maxResults === void 0)
+    return "";
+  if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 1e7)
+    throw new Error("The results limit must be a whole number from 1 to 10,000,000.");
+  return `set max_results_per_search=${maxResults}; `;
+}
+function chunkQuery(config, runId, cacheTag, chunk) {
+  return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag, chunk);
+}
+function chunkStages(config, runId, cacheTag, chunk) {
+  const base = withExtraFields(chunkSourceQuery(config, chunk), config.extraFields, config.tags, config.eventTime);
+  switch (config.delivery) {
+    case "search":
+      return base;
+    case "direct":
+      if (!config.send)
+        throw new Error("Direct to Stream needs a send target.");
+      return `${trimTrailingPipe(base)}${markerStage(config.send, runId, "send")} | ${sendClause(config.send)}`;
+    case "lake": {
+      if (!config.lake || !cacheTag)
+        throw new Error("Lake cache runs need a dataset and a cache tag.");
+      let exportStage = trimLeadingPipe(config.lake.exportClause).replaceAll("{dataset}", config.lake.datasetId);
+      if (config.lake.tee && !/\btee\s*=/i.test(exportStage))
+        exportStage = `${trimTrailingPipe(exportStage)} tee=true`;
+      return `${trimTrailingPipe(base)} | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)} | ${exportStage}`;
+    }
+    case "export": {
+      if (!config.export)
+        throw new Error("Export runs need a dataset.");
+      if (config.export.tag && !cacheTag)
+        throw new Error("Tagged exports need an attempt tag.");
+      const tags = config.export.tag ? ` | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)}` : "";
+      return `${trimTrailingPipe(base)}${tags} | ${exportClause(config.export)}`;
+    }
+  }
+}
+function alertQuery(run, target) {
+  const leaves = run.chunks.filter((c) => c.status !== "split");
+  const done = leaves.filter((c) => c.status === "completed").length;
+  const failed = leaves.filter((c) => c.status === "failed").length;
+  const fields = [
+    `sourcetype=${kqlString("search_splitter:alert")}`,
+    `run_id=${kqlString(run.id)}`,
+    `run_name=${kqlString(run.config.name)}`,
+    `status=${kqlString(run.status)}`,
+    `delivery=${kqlString(run.config.delivery)}`,
+    `chunks=${leaves.length}`,
+    `chunks_completed=${done}`,
+    `chunks_failed=${failed}`,
+    `message=${kqlString(`Search Splitter run "${run.config.name}" finished ${run.status.replaceAll("_", " ")}: ${done} of ${leaves.length} chunks completed${failed ? `, ${failed} failed` : ""}.`)}`
+  ];
+  return `print ${fields.join(", ")} | ${sendClause({ group: target.group, url: target.url, tee: false })}`;
+}
+function writesAsItRuns(delivery) {
+  return delivery === "direct" || delivery === "export";
+}
+function exportCountQuery(datasetId, runId) {
+  return `cribl dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)} | summarize n=count() by sc_try`;
+}
+function exportCleanQuery(datasetId, runId, supersededTags, finalTags) {
+  const base = `dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)}`;
+  if (supersededTags.length && supersededTags.length <= finalTags.length) {
+    return `${base} | where sc_try !in (${supersededTags.map(kqlString).join(", ")})`;
+  }
+  return `${base}${cacheTagFilter(finalTags)}`;
+}
+function cacheTagFilter(tags) {
+  if (!tags.length)
+    return " | where false";
+  return ` | where sc_try in (${tags.map(kqlString).join(", ")})`;
+}
+function verifyQuery(datasetId, tags) {
+  return `cribl dataset=${kqlString(datasetId)}${cacheTagFilter(tags)} | summarize n=count() by sc_try`;
+}
+function finalSendQuery(datasetId, tags, target, maxResults, runId) {
+  const marker = runId ? markerStage(target, runId, "send") : "";
+  return `${resultsLimitPrefix(maxResults)}cribl dataset=${kqlString(datasetId)}${cacheTagFilter(tags)} | project-away sc_run, sc_try${marker} | ${sendClause(target)}`;
+}
+function newCacheTag(runId, chunkId, attempt) {
+  return `${runId}-${chunkId}-${attempt}`;
+}
+var DS_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[A-Za-z0-9_*-]+)`;
+var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+dataset\s*=\s*${DS_VALUE})+\s*\)`, "i");
+
 // shared/billy.ts
 function agentRequest(messages, sessionId, turnId) {
   return { messages, sessionId, turnId, stream: false, context: { resources: { availableDatasets: [] }, files: {} }, tools: [] };
@@ -253,7 +726,8 @@ var CriblApi = class {
     const res = await this.call(this.jobs(), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ query, earliest, latest })
+      // {{earliest}} and {{latest}} in the query become this search's own range (query.ts fillTimeTokens).
+      body: JSON.stringify({ query: fillTimeTokens(query, earliest, latest), earliest, latest })
     });
     if (!res.ok)
       return toError(res);
@@ -1249,428 +1723,6 @@ function replanUnstarted(chunks, size, prefix) {
   const out = [...chunks.filter((c) => !drop.has(c.id)), ...added].sort((a, b) => a.earliest - b.earliest || (a.status === "split" ? -1 : 0));
   return { chunks: out, removed: drop.size, added: added.length };
 }
-
-// shared/historySource.ts
-var HISTORY_MAX_JOBS = 5e3;
-var cleanId = (id) => id.replace(/["\\\s]/g, "");
-function isJobId(id) {
-  return /^\d{10,}\.[A-Za-z0-9]+$/.test(id.trim());
-}
-function isHistoryRun(config) {
-  return config.source?.kind === "history";
-}
-function historyQuery(jobId) {
-  return `dataset="$vt_results" jobId="${cleanId(jobId)}"`;
-}
-function chunkSourceQuery(config, chunk) {
-  if (!isHistoryRun(config))
-    return config.query;
-  if (!chunk?.sourceJobId)
-    throw new Error("A history run chunk needs the search job it reads.");
-  return historyQuery(chunk.sourceJobId);
-}
-function historyChunks(source) {
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const j of source.jobs) {
-    const id = cleanId(j.jobId);
-    if (!id || seen.has(id))
-      continue;
-    seen.add(id);
-    out.push({ id: `h${out.length + 1}`, earliest: j.earliest, latest: Math.max(j.latest, j.earliest + 1), status: "pending", attempts: 0, sourceJobId: id });
-  }
-  return out;
-}
-function validateHistory(config) {
-  if (!isHistoryRun(config))
-    return [];
-  const out = [];
-  const jobs = config.source.jobs;
-  if (!jobs.length)
-    out.push("Pick at least one search from Search history.");
-  if (jobs.length > HISTORY_MAX_JOBS)
-    out.push(`A history run takes at most ${HISTORY_MAX_JOBS.toLocaleString("en-US")} searches; pick fewer or start more than one run.`);
-  const bad = jobs.filter((j) => !isJobId(j.jobId));
-  if (bad.length)
-    out.push(`These don't look like Cribl Search job ids: ${bad.slice(0, 5).map((j) => j.jobId).join(", ")}${bad.length > 5 ? ", \u2026" : ""}.`);
-  if (config.delivery === "search")
-    out.push("Sending history results needs a destination: Direct to Stream, Lake cache, Export to Lake or Export to Lakehouse. The results are already in Search history.");
-  return out;
-}
-
-// shared/types.ts
-var ENGINE_SIZES = ["3xsmall", "2xsmall", "xsmall", "small", "medium", "large", "xlarge", "2xlarge"];
-var DEFAULT_SETTINGS = {
-  engine: "auto",
-  defaultConcurrency: 2,
-  maxConcurrency: 8,
-  retries: 2,
-  pollIntervalSeconds: 3,
-  backendPollSeconds: 10,
-  jobTimeoutMinutes: 60,
-  defaultRowLimit: 5e4,
-  defaultTimeZone: "local",
-  lakeId: "default",
-  cacheRetentionDays: 7,
-  exportClause: "export to lake {dataset}",
-  sendGroup: "default",
-  maxChunks: 1e3,
-  keepRuns: 100,
-  approvalBytes: 1e12,
-  approvalSearchHours: 24
-};
-
-// shared/tags.ts
-var MAX_TAGS = 20;
-var TAG_TOKENS = ["{YYmmddHH}", "{YYYYmmddHH}", "{YYYYmmdd}", "{run}"];
-var TAG_VALUE = /^[A-Za-z0-9_.:\-{}]{1,128}$/;
-function resolveTag(template, atMs, runId) {
-  const iso = new Date(atMs).toISOString();
-  const ymdh = iso.slice(0, 13).replace(/[-T]/g, "");
-  return template.replace(/\{YYYYmmddHH\}/g, ymdh).replace(/\{YYmmddHH\}/g, ymdh.slice(2)).replace(/\{YYYYmmdd\}/g, ymdh.slice(0, 8)).replace(/\{run\}/g, runId);
-}
-function resolveTags(tags, atMs, runId) {
-  return { ...tags, values: [...new Set(tags.templates.map((t) => resolveTag(t.trim(), atMs, runId)).filter(Boolean))] };
-}
-function validateTags(tags) {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tags.field))
-    return `"${tags.field}" is not a valid field name for tags. Use letters, digits and underscores.`;
-  if (["_time", "_raw", "sc_run", "sc_try"].includes(tags.field))
-    return `"${tags.field}" can't hold tags; choose another field name.`;
-  if (tags.templates.length > MAX_TAGS)
-    return `Use at most ${MAX_TAGS} tags.`;
-  const bad = tags.templates.find((t) => !TAG_VALUE.test(t.trim()));
-  if (bad !== void 0)
-    return `Tag "${bad}" can contain only letters, digits, _ . : - and tokens such as {YYmmddHH}, up to 128 characters.`;
-  const token = tags.templates.flatMap((t) => t.match(/\{[^}]*\}/g) ?? []).find((t) => !TAG_TOKENS.includes(t));
-  if (token)
-    return `Unknown token ${token}. Use ${TAG_TOKENS.join(", ")}.`;
-  return void 0;
-}
-function tagsStage(tags) {
-  const values = tags?.values ?? [];
-  if (!tags || !values.length)
-    return void 0;
-  return `extend ${tags.field}=pack_array(${values.map((v) => JSON.stringify(v)).join(", ")})`;
-}
-
-// shared/query.ts
-var ENGINE_ID = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-var CUSTOM_URL_GROUP = "__url__";
-var IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
-var GROUP_ID = /^[A-Za-z0-9_.-]+$/;
-var DATASET_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,511}$/;
-var RESERVED_FIELDS = ["_time", "sc_run", "sc_try", "sc_route"];
-var MARKER_FIELD = "sc_route";
-function markerFor(runId, key) {
-  return `${runId}_${key}`;
-}
-function shortHash(text) {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h.toString(16).padStart(8, "0");
-}
-function sharedRouteKey(group, outputs, pipeline) {
-  const via = pipeline && pipeline !== "passthru" ? `|${pipeline}` : "";
-  return `shared_${shortHash(`${group || "default"}|${[...outputs].sort().join(",")}${via}`)}`;
-}
-function targetMarker(target, runId, key) {
-  const r = target.routing;
-  return r?.mode === "route" && r.reuse ? sharedRouteKey(target.group, r.outputs, r.pipeline) : markerFor(runId, key);
-}
-function markerStage(target, runId, key) {
-  return target.routing ? ` | extend ${MARKER_FIELD}=${kqlString(targetMarker(target, runId, key))}` : "";
-}
-var kqlString = (value) => JSON.stringify(value);
-function trimTrailingPipe(query) {
-  return query.trim().replace(/\|\s*$/, "").trim();
-}
-function trimLeadingPipe(clause) {
-  return clause.trim().replace(/^\|\s*/, "").trim();
-}
-function endsWithSend(query) {
-  return /\|\s*send\b[^|]*$/i.test(query);
-}
-function checkQuery(query, delivery) {
-  const q = query.trim();
-  const issues = [];
-  if (!q) {
-    issues.push({ level: "error", message: "Enter a KQL query." });
-    return issues;
-  }
-  if (/\b(earliest|latest)\s*=/i.test(q)) {
-    issues.push({
-      level: "warning",
-      message: "The query sets earliest or latest. Each chunk supplies its own time range, so remove these."
-    });
-  }
-  if (endsWithSend(q) && delivery !== "search") {
-    issues.push({
-      level: "error",
-      message: "Remove the send operator from the query. The app adds it from the Delivery settings."
-    });
-  }
-  if (endsWithSend(q) && delivery === "search") {
-    issues.push({
-      level: "warning",
-      message: "This query sends data itself. Retried chunks can deliver events twice. Choose Direct to Stream or Lake cache instead."
-    });
-  }
-  if (/\|\s*export\b/i.test(q) && delivery === "export") {
-    issues.push({ level: "error", message: "Remove the export operator from the query. The app adds it from the Delivery settings." });
-  }
-  if (/\|\s*(export|limit|take)\b/i.test(q) && delivery === "lake") {
-    issues.push({ level: "warning", message: "The Lake cache adds its own export stage. Avoid export, limit or take in the query." });
-  }
-  return issues;
-}
-function validateExtraField(field) {
-  if (!IDENTIFIER.test(field.name))
-    return `"${field.name}" is not a valid field name. Use letters, digits and underscores.`;
-  if (RESERVED_FIELDS.includes(field.name))
-    return `"${field.name}" is reserved by the app.`;
-  return void 0;
-}
-var MAX_ROUTED_OUTPUTS = 10;
-function validateSendTarget(target) {
-  if (target.group === CUSTOM_URL_GROUP) {
-    const url = (target.url ?? "").trim();
-    if (!url)
-      return "Enter the ingest URL of your Cribl HTTP Source.";
-    if (!/^https?:\/\/[^\s"]+$/i.test(url))
-      return "Enter a full URL such as https://in.example.com:10200 (no spaces or quotes).";
-    if (target.routing?.mode === "route")
-      return `Routing to Destinations needs a Worker Group. With a custom URL, choose "I'll set up Stream myself".`;
-    return void 0;
-  }
-  if (target.group && target.group !== "default" && !GROUP_ID.test(target.group))
-    return "The Worker Group id contains invalid characters.";
-  const r = target.routing;
-  if (r?.mode === "route") {
-    if (!r.outputs.length)
-      return `Choose at least one Stream Destination or add a Cribl Lake dataset, or choose "I'll set up Stream myself".`;
-    if (r.outputs.length > MAX_ROUTED_OUTPUTS)
-      return `Choose at most ${MAX_ROUTED_OUTPUTS} Stream Destinations.`;
-    if (new Set(r.outputs).size !== r.outputs.length)
-      return "A Stream Destination is listed twice.";
-    if (r.outputs.some((o) => !/^[A-Za-z0-9_.:-]+$/.test(o)))
-      return "A Stream Destination id contains invalid characters.";
-    for (const l of r.lakeOutputs ?? []) {
-      if (!DATASET_ID.test(l.datasetId))
-        return `"${l.datasetId}" is not a valid Lake dataset name (letters, digits, _ and -).`;
-      if (!r.outputs.includes(lakeOutputId(l.datasetId)))
-        return `The Lake Destination for ${l.datasetId} is missing from the Destinations.`;
-      if (l.create && !(l.create.retentionDays >= 1 && l.create.retentionDays <= 3650))
-        return `Retention for the new Lake dataset ${l.datasetId} must be 1 to 3650 days.`;
-      const layoutErr = validateLakeLayout(l.create);
-      if (layoutErr)
-        return `${l.datasetId}: ${layoutErr}`;
-    }
-    if (new Set((r.lakeOutputs ?? []).map((l) => l.datasetId)).size !== (r.lakeOutputs ?? []).length)
-      return "The same Lake dataset is listed twice.";
-    if (!["remove", "disable", "keep"].includes(r.cleanup))
-      return "Choose what happens to the Route when the run ends.";
-    if (r.pipeline !== void 0 && !/^[A-Za-z0-9_.:-]{1,512}$/.test(r.pipeline))
-      return "The Pipeline id contains invalid characters.";
-  }
-  return void 0;
-}
-function validateLakeLayout(l) {
-  if (!l)
-    return void 0;
-  if (l.format !== void 0 && l.format !== "json" && l.format !== "parquet")
-    return "Choose Parquet or JSON for the new Lake dataset.";
-  const p = l.partitions ?? [];
-  if (p.length > 3)
-    return "A Lake dataset takes at most 3 Lake Partitions.";
-  if (new Set(p).size !== p.length)
-    return "A Lake Partition is listed twice.";
-  for (const f of p) {
-    if (!IDENTIFIER.test(f))
-      return `"${f}" is not a valid Lake Partition field. Use letters, digits and underscores.`;
-    if (f === "_time")
-      return "Lake datasets are already partitioned by _time; choose other fields as Lake Partitions.";
-  }
-  return void 0;
-}
-function validateExportTarget(t) {
-  if (!t.datasetId.trim())
-    return `Choose the ${t.kind === "lake" ? "Lake" : "Search"} dataset to export to.`;
-  if (!DATASET_ID.test(t.datasetId))
-    return "Dataset IDs can contain only letters, digits, underscores and hyphens.";
-  if (t.create?.suffix && t.datasetId.length > 501)
-    return "The dataset ID is too long to add the date and hour; shorten it to 501 characters or turn the suffix off.";
-  if (t.kind === "lake" && t.lakeId && !DATASET_ID.test(t.lakeId))
-    return "The Lake ID contains invalid characters.";
-  if (t.create && !(t.create.retentionDays >= 1))
-    return "Retention must be at least one day.";
-  if (t.create && t.kind === "lake") {
-    const err = validateLakeLayout(t.create);
-    if (err)
-      return err;
-  }
-  if (t.create && t.kind === "search") {
-    if (!t.create.engineId?.trim())
-      return "Choose the lakehouse engine for the new dataset, or create one.";
-    if (!ENGINE_ID.test(t.create.engineId))
-      return "Engine IDs start with a letter and contain only letters, digits and underscores.";
-    if (t.create.engineId === "main")
-      return "The engine ID main is reserved.";
-    if (t.create.newEngine && !ENGINE_SIZES.includes(t.create.newEngine.tierSize))
-      return "Choose a size for the new engine.";
-    if (t.create.retentionDays > 3650)
-      return "Search datasets keep data for at most 10 years (3650 days).";
-  }
-  if (t.create?.newEngine && t.kind !== "search")
-    return "Only Search dataset exports can create an engine.";
-  return void 0;
-}
-function exportClause(t) {
-  const err = validateExportTarget(t);
-  if (err)
-    throw new Error(err);
-  return `export to ${t.kind} ${t.datasetId}${t.tee ? " tee=true" : ""}`;
-}
-function sendClause(target) {
-  const tee = target.tee ? " tee=true" : "";
-  if (target.group === CUSTOM_URL_GROUP)
-    return `send${tee} ${kqlString((target.url ?? "").trim())}`;
-  if (!target.group || target.group === "default")
-    return `send${tee}`;
-  if (!GROUP_ID.test(target.group))
-    throw new Error(`Invalid Worker Group id: ${target.group}`);
-  return `send${tee} group=${target.group}`;
-}
-var EVENT_TIME_DIVISOR = { s: "1", ms: "1000", us: "1000000", ns: "1000000000" };
-function fieldRef(name) {
-  return `['${name}']`;
-}
-function validateEventTime(et) {
-  if (!IDENTIFIER.test(et.field))
-    return `"${et.field}" is not a valid field name. Use letters, digits and underscores.`;
-  if (et.field === "_time")
-    return "Choose the field that holds the event\u2019s own time, not _time.";
-  if (!["auto", "s", "ms", "us", "ns"].includes(et.unit))
-    return "Choose the unit of the event time field.";
-  return void 0;
-}
-function eventTimeStage(et) {
-  const err = validateEventTime(et);
-  if (err)
-    throw new Error(err);
-  const v = `todouble(${fieldRef(et.field)})`;
-  const div = et.unit === "auto" ? `iff(${v} > 100000000000000000, 1000000000, iff(${v} > 100000000000000, 1000000, iff(${v} > 100000000000, 1000, 1)))` : EVENT_TIME_DIVISOR[et.unit];
-  const value = div === "1" ? v : `${v} / ${div}`;
-  return `extend _time=iff(isnotnull(${v}), ${value}, _time)`;
-}
-function withExtraFields(query, fields, tags, eventTime) {
-  let q = query;
-  if (eventTime)
-    q = `${trimTrailingPipe(q)} | ${eventTimeStage(eventTime)}`;
-  if (fields.length) {
-    for (const f of fields) {
-      const err = validateExtraField(f);
-      if (err)
-        throw new Error(err);
-    }
-    q = `${trimTrailingPipe(q)} | extend ${fields.map((f) => `${f.name}=${kqlString(f.value)}`).join(", ")}`;
-  }
-  const t = tagsStage(tags);
-  if (t) {
-    const err = validateTags(tags);
-    if (err)
-      throw new Error(err);
-    q = `${trimTrailingPipe(q)} | ${t}`;
-  }
-  return q;
-}
-function resultsLimitPrefix(maxResults) {
-  if (maxResults === void 0)
-    return "";
-  if (!Number.isInteger(maxResults) || maxResults < 1 || maxResults > 1e7)
-    throw new Error("The results limit must be a whole number from 1 to 10,000,000.");
-  return `set max_results_per_search=${maxResults}; `;
-}
-function chunkQuery(config, runId, cacheTag, chunk) {
-  return resultsLimitPrefix(config.maxResults) + chunkStages(config, runId, cacheTag, chunk);
-}
-function chunkStages(config, runId, cacheTag, chunk) {
-  const base = withExtraFields(chunkSourceQuery(config, chunk), config.extraFields, config.tags, config.eventTime);
-  switch (config.delivery) {
-    case "search":
-      return base;
-    case "direct":
-      if (!config.send)
-        throw new Error("Direct to Stream needs a send target.");
-      return `${trimTrailingPipe(base)}${markerStage(config.send, runId, "send")} | ${sendClause(config.send)}`;
-    case "lake": {
-      if (!config.lake || !cacheTag)
-        throw new Error("Lake cache runs need a dataset and a cache tag.");
-      let exportStage = trimLeadingPipe(config.lake.exportClause).replaceAll("{dataset}", config.lake.datasetId);
-      if (config.lake.tee && !/\btee\s*=/i.test(exportStage))
-        exportStage = `${trimTrailingPipe(exportStage)} tee=true`;
-      return `${trimTrailingPipe(base)} | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)} | ${exportStage}`;
-    }
-    case "export": {
-      if (!config.export)
-        throw new Error("Export runs need a dataset.");
-      if (config.export.tag && !cacheTag)
-        throw new Error("Tagged exports need an attempt tag.");
-      const tags = config.export.tag ? ` | extend sc_run=${kqlString(runId)}, sc_try=${kqlString(cacheTag)}` : "";
-      return `${trimTrailingPipe(base)}${tags} | ${exportClause(config.export)}`;
-    }
-  }
-}
-function alertQuery(run, target) {
-  const leaves = run.chunks.filter((c) => c.status !== "split");
-  const done = leaves.filter((c) => c.status === "completed").length;
-  const failed = leaves.filter((c) => c.status === "failed").length;
-  const fields = [
-    `sourcetype=${kqlString("search_splitter:alert")}`,
-    `run_id=${kqlString(run.id)}`,
-    `run_name=${kqlString(run.config.name)}`,
-    `status=${kqlString(run.status)}`,
-    `delivery=${kqlString(run.config.delivery)}`,
-    `chunks=${leaves.length}`,
-    `chunks_completed=${done}`,
-    `chunks_failed=${failed}`,
-    `message=${kqlString(`Search Splitter run "${run.config.name}" finished ${run.status.replaceAll("_", " ")}: ${done} of ${leaves.length} chunks completed${failed ? `, ${failed} failed` : ""}.`)}`
-  ];
-  return `print ${fields.join(", ")} | ${sendClause({ group: target.group, url: target.url, tee: false })}`;
-}
-function writesAsItRuns(delivery) {
-  return delivery === "direct" || delivery === "export";
-}
-function exportCountQuery(datasetId, runId) {
-  return `cribl dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)} | summarize n=count() by sc_try`;
-}
-function exportCleanQuery(datasetId, runId, supersededTags, finalTags) {
-  const base = `dataset=${kqlString(datasetId)} | where sc_run == ${kqlString(runId)}`;
-  if (supersededTags.length && supersededTags.length <= finalTags.length) {
-    return `${base} | where sc_try !in (${supersededTags.map(kqlString).join(", ")})`;
-  }
-  return `${base}${cacheTagFilter(finalTags)}`;
-}
-function cacheTagFilter(tags) {
-  if (!tags.length)
-    return " | where false";
-  return ` | where sc_try in (${tags.map(kqlString).join(", ")})`;
-}
-function verifyQuery(datasetId, tags) {
-  return `cribl dataset=${kqlString(datasetId)}${cacheTagFilter(tags)} | summarize n=count() by sc_try`;
-}
-function finalSendQuery(datasetId, tags, target, maxResults, runId) {
-  const marker = runId ? markerStage(target, runId, "send") : "";
-  return `${resultsLimitPrefix(maxResults)}cribl dataset=${kqlString(datasetId)}${cacheTagFilter(tags)} | project-away sc_run, sc_try${marker} | ${sendClause(target)}`;
-}
-function newCacheTag(runId, chunkId, attempt) {
-  return `${runId}-${chunkId}-${attempt}`;
-}
-var DS_VALUE = String.raw`("(?:[^"\\]|\\.)*"|[A-Za-z0-9_*-]+)`;
-var DS_GROUP = new RegExp(String.raw`\(\s*dataset\s*=\s*${DS_VALUE}(?:\s+or\s+dataset\s*=\s*${DS_VALUE})+\s*\)`, "i");
 
 // shared/streamRouting.ts
 var CRIBL_HTTP_INPUT = `cribl_http:${CRIBL_HTTP_ID}`;
