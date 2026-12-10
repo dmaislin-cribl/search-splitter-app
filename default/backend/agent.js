@@ -4114,7 +4114,7 @@ function validateSetup(config, settings) {
   if (n2 > settings.maxChunks) {
     errors.push(`This would create ${n2.toLocaleString()} chunks. The limit is ${settings.maxChunks.toLocaleString()}. Use a larger chunk size or a shorter time range.`);
   }
-  step = 2;
+  step = 1;
   if (!(config.concurrency >= 1 && config.concurrency <= settings.maxConcurrency)) {
     errors.push(`Run between 1 and ${settings.maxConcurrency} parallel searches at a time.`);
   }
@@ -4123,7 +4123,7 @@ function validateSetup(config, settings) {
     if (e)
       errors.push(e);
   }
-  step = 3;
+  step = 2;
   if (config.eventTime) {
     const e = validateEventTime(config.eventTime);
     if (e)
@@ -4136,7 +4136,7 @@ function validateSetup(config, settings) {
     if (config.extraFields.some((f) => f.name === config.tags.field))
       errors.push(`"${config.tags.field}" is both an extra field and the tags field. Use one or the other.`);
   }
-  step = 4;
+  step = 3;
   if (config.alert?.send) {
     const e = validateSendTarget({ ...config.alert.send, tee: false });
     if (e)
@@ -4144,11 +4144,11 @@ function validateSetup(config, settings) {
   }
   for (const e of validateNotify(config.alert?.notify))
     errors.push(`Alert: ${e}`);
-  step = 2;
+  step = 1;
   if (config.maxResults !== void 0 && !(Number.isInteger(config.maxResults) && config.maxResults >= 1 && config.maxResults <= 1e7)) {
     errors.push("The results limit must be a whole number from 1 to 10,000,000.");
   }
-  step = 3;
+  step = 2;
   if (config.delivery === "export") {
     if (!config.export)
       errors.push("Choose the dataset to export to.");
