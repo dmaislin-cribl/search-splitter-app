@@ -650,6 +650,126 @@ function vendorProblems(cfg) {
   return out;
 }
 
+// shared/ddaa.ts
+var RESTORE_KEEP_DAYS = 30;
+var RESTORE_WARN_DAYS = 25;
+var RESTORE_STABLE_CHECKS = 2;
+var DDAA_ARGS = { index: "index", start: "startTime", end: "endTime", email: "email", id: "restoreId" };
+var splIndex = (v) => /^[\w.:*-]+$/.test(v) ? v : JSON.stringify(v);
+var kqlArg2 = (name, value) => `${name}='${value.replace(/'/g, "%27")}'`;
+var ds = (id) => `dataset=${JSON.stringify(id)}`;
+function restoreCountSpl(indexes) {
+  const idx = indexes.map((i) => `index=${splIndex(i)}`);
+  return `| tstats count where ${idx.length > 1 ? `(${idx.join(" OR ")})` : idx[0] ?? "index=*"}`;
+}
+function restoreCountQuery(dataset, indexes) {
+  return `${ds(dataset)} query='${encodeSpl(restoreCountSpl(indexes)).replace(/'/g, "%27")}' startTime='{{earliest:epoch}}' endTime='{{latest:epoch}}' | summarize n=sum(tolong(count))`;
+}
+function ddaaQuery(dataset, index, extra = {}) {
+  const role = dataset.replace(/^.*_(ddaa_\w+)$/, "$1");
+  const parts = [ds(dataset), kqlArg2(DDAA_ARGS.index, index)];
+  if (role !== "ddaa_status" && role !== "ddaa_clear")
+    parts.push(`${DDAA_ARGS.start}='{{earliest:epoch}}'`, `${DDAA_ARGS.end}='{{latest:epoch}}'`);
+  if (role === "ddaa_restore")
+    parts.push(kqlArg2(DDAA_ARGS.email, extra.email ?? ""));
+  if (role === "ddaa_clear")
+    parts.push(kqlArg2(DDAA_ARGS.id, extra.restoreId ?? ""));
+  return parts.join(" ");
+}
+function flat(row) {
+  const out = {};
+  const walk = (o, depth) => {
+    if (!o || typeof o !== "object" || depth > 4)
+      return;
+    if (Array.isArray(o)) {
+      if (o.length)
+        walk(o[0], depth + 1);
+      return;
+    }
+    for (const [k, v] of Object.entries(o)) {
+      const key = k.split(".").pop().toLowerCase();
+      if (v && typeof v === "object")
+        walk(v, depth + 1);
+      else if (!(key in out))
+        out[key] = v;
+    }
+  };
+  walk(row, 0);
+  return out;
+}
+var num = (v) => v === void 0 || v === null || v === "" ? void 0 : Number.isFinite(Number(v)) ? Number(v) : void 0;
+function normalizeRestoreStatus(v) {
+  const s = String(v ?? "").toLowerCase().replace(/[\s_-]+/g, "");
+  if (!s)
+    return void 0;
+  if (/^(pending|queued|requested|scheduled)$/.test(s))
+    return "Pending";
+  if (/^(inprogress|running|restoring|started)$/.test(s))
+    return "In progress";
+  if (/^(success|succeeded|successful|complete|completed|done|restored)$/.test(s))
+    return "Success";
+  if (/^(cleared|clearing|deleted|removed)$/.test(s))
+    return "Cleared";
+  if (/^expired$/.test(s))
+    return "Expired";
+  if (/^(failed|failure|error|canceled|cancelled)$/.test(s))
+    return "Failed";
+  return void 0;
+}
+function readRestores(rows) {
+  const out = [];
+  for (const r of rows) {
+    const f = flat(r);
+    const status = normalizeRestoreStatus(f.status ?? f.state ?? f.restore_status ?? f.restorestatus);
+    const idv = f.restore_id ?? f.restoreid ?? f.id ?? f.name ?? f.sid;
+    const id = typeof idv === "string" || typeof idv === "number" ? String(idv) : void 0;
+    const time = (v) => {
+      const n3 = num(v);
+      if (n3 !== void 0)
+        return n3 > 1e12 ? Math.floor(n3 / 1e3) : n3;
+      const ms2 = typeof v === "string" ? Date.parse(v) : NaN;
+      return Number.isFinite(ms2) ? Math.floor(ms2 / 1e3) : void 0;
+    };
+    const earliest = time(f.earliest_time ?? f.earliest ?? f.start_time ?? f.start);
+    const latest = time(f.latest_time ?? f.latest ?? f.end_time ?? f.end);
+    if (status || id)
+      out.push({ ...status ? { status } : {}, ...id ? { id } : {}, ...earliest !== void 0 ? { earliest } : {}, ...latest !== void 0 ? { latest } : {} });
+  }
+  return out;
+}
+function statusForRange(entries, earliest, latest) {
+  const covering = entries.filter((e) => e.earliest !== void 0 && e.latest !== void 0 && e.earliest < latest && e.latest > earliest);
+  return covering[covering.length - 1] ?? entries[entries.length - 1];
+}
+function countSaysReady(baseline, prev, count, stable) {
+  if (count <= baseline)
+    return { ready: false, stable: 0 };
+  const next = prev === count ? stable + 1 : 1;
+  return { ready: next >= RESTORE_STABLE_CHECKS, stable: next };
+}
+function restoreExpiresAt(readyAtMs) {
+  return readyAtMs + RESTORE_KEEP_DAYS * 864e5;
+}
+function restoreProblems(s, range, nowMs) {
+  const rc = s.restore;
+  if (!rc)
+    return [];
+  const out = [];
+  if (!rc.indexes.length)
+    out.push("Restore from DDAA: pick the archived indexes to restore (What to copy).");
+  if (!rc.requestedAt)
+    out.push('Restore from DDAA: press Restore in the walkthrough, or restore in Splunk Web and tick "I requested the restore".');
+  if (!rc.countDataset)
+    out.push("Restore from DDAA: connect to Splunk first, so the run can check when the restore is done.");
+  if (range.latest * 1e3 > nowMs)
+    out.push("Restore from DDAA: archived data is in the past, so end the time range before now.");
+  if (!(rc.pollMinutes >= 1))
+    out.push("Restore from DDAA: check Splunk at least every 1 minute or more.");
+  if (!(rc.maxWaitHours >= 1))
+    out.push("Restore from DDAA: wait at least 1 hour for the restore.");
+  return out;
+}
+
 // shared/splunk.ts
 var SPLUNK_PARAMS = { spl: "query", start: "startTime", end: "endTime", sid: "sid", offset: "offset", count: "count" };
 var SPLUNK_PAGE_DEFAULT = 1e4;
@@ -683,24 +803,24 @@ function encodeSpl(spl) {
   return spl.replace(/%/g, "%25").replace(/&/g, "%26").replace(/\+/g, "%2B").replace(/'/g, "%27");
 }
 var arg = (name, value) => `${name}='${value.replace(/'/g, "%27")}'`;
-var ds = (id) => `dataset=${JSON.stringify(id)}`;
+var ds2 = (id) => `dataset=${JSON.stringify(id)}`;
 function cleanupStage() {
   return ` | extend _time=coalesce(todouble(${SPLUNK_TIME_FIELD}), _time) | project-away ${[SPLUNK_TIME_FIELD, ...SPLUNK_INTERNAL_FIELDS].join(", ")}`;
 }
 function jobQuery(s) {
   if (isXsiam(s))
-    return `${ds(s.dataset)} ${kqlArg("query", templateValue(s.spl.trim()))} startTime='{{earliest:epoch_ms}}' endTime='{{latest:epoch_ms}}'`;
+    return `${ds2(s.dataset)} ${kqlArg("query", templateValue(s.spl.trim()))} startTime='{{earliest:epoch_ms}}' endTime='{{latest:epoch_ms}}'`;
   const p = params(s);
-  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'`;
+  return `${ds2(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'`;
 }
 function statusQuery(s, sid) {
-  return `${ds(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
+  return `${ds2(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
 }
 function pageQuery(s, sid, offset, size) {
   if (isXsiam(s))
-    return `${ds(s.resultsDataset ?? "")} ${arg("sid", sid)}${xsiamCleanup()}`;
+    return `${ds2(s.resultsDataset ?? "")} ${arg("sid", sid)}${xsiamCleanup()}`;
   const p = params(s);
-  return `${ds(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
+  return `${ds2(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
 }
 function pageRowCap(config) {
   const d = config.delivery;
@@ -726,7 +846,7 @@ function isSplunkControl(config, c) {
 }
 function splunkCountQuery(s) {
   const p = params(s);
-  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForCount(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}' | summarize n=sum(tolong(count))`;
+  return `${ds2(s.dataset)} ${arg(p.spl, encodeSpl(splForCount(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}' | summarize n=sum(tolong(count))`;
 }
 function readSid(rows) {
   for (const r of rows) {
@@ -752,9 +872,9 @@ function readStatus(rows) {
     const isDone = get("isDone");
     if (isDone === void 0 && !state)
       continue;
-    const num = (v) => v === void 0 || v === null || v === "" ? void 0 : Number.isFinite(Number(v)) ? Number(v) : void 0;
+    const num2 = (v) => v === void 0 || v === null || v === "" ? void 0 : Number.isFinite(Number(v)) ? Number(v) : void 0;
     const failed = state === "FAILED" || isTrue(get("isFailed")) ? String(get("messages")?.map((m) => m.text ?? "").filter(Boolean).join(" ") || "Splunk reports the search job failed.") : void 0;
-    return { done: isTrue(isDone) || state === "DONE" || !!failed, ...failed ? { failed } : {}, resultCount: num(get("resultCount")), eventCount: num(get("eventCount")) };
+    return { done: isTrue(isDone) || state === "DONE" || !!failed, ...failed ? { failed } : {}, resultCount: num2(get("resultCount")), eventCount: num2(get("eventCount")) };
   }
   return void 0;
 }
@@ -1567,8 +1687,8 @@ var CriblApi = class {
       if (sent === void 0)
         return void 0;
       const t = m?.totalMetrics ?? {};
-      const num = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
-      return { sent, dropped: m?.sendMetrics?.droppedEvents, ...num(t.bytesIn) !== void 0 ? { bytesIn: num(t.bytesIn) } : {}, ...num(t.eventsIn) !== void 0 ? { eventsIn: num(t.eventsIn) } : {} };
+      const num2 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { sent, dropped: m?.sendMetrics?.droppedEvents, ...num2(t.bytesIn) !== void 0 ? { bytesIn: num2(t.bytesIn) } : {}, ...num2(t.eventsIn) !== void 0 ? { eventsIn: num2(t.eventsIn) } : {} };
     } catch {
       return void 0;
     }
@@ -1581,8 +1701,8 @@ var CriblApi = class {
         return {};
       const body = await res.json();
       const t = (body?.metrics ?? body?.items?.[0]?.metrics ?? body)?.totalMetrics ?? {};
-      const num = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
-      return { bytes: num(t.bytesIn), events: num(t.eventsIn) };
+      const num2 = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : void 0;
+      return { bytes: num2(t.bytesIn), events: num2(t.eventsIn) };
     } catch {
       return {};
     }
@@ -2311,7 +2431,7 @@ var CriblApi = class {
   }
 };
 function parseExportStats(rows) {
-  const num = (r, re) => {
+  const num2 = (r, re) => {
     for (const [k, v] of Object.entries(r)) {
       if (re.test(k) && typeof v === "number" && Number.isFinite(v))
         return v;
@@ -2326,8 +2446,8 @@ function parseExportStats(rows) {
   let deltas = false;
   let totals = 0;
   for (const r of rows) {
-    const delta = num(r, /^eventsOut$/);
-    const total = num(r, /^totalEventsOut$/);
+    const delta = num2(r, /^eventsOut$/);
+    const total = num2(r, /^totalEventsOut$/);
     if (delta === void 0 && total === void 0)
       continue;
     seen = true;
@@ -2336,17 +2456,17 @@ function parseExportStats(rows) {
       deltas = true;
     } else if (/complete|stopped/i.test(String(r.status ?? "")))
       totals += total;
-    const d = num(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
+    const d = num2(r, /^(events_?dropped|dropped(_?events)?|totalEventsDropped)$/i);
     if (d !== void 0)
       dropped = Math.max(dropped ?? 0, d);
   }
   if (seen)
     return { sent: deltas ? sum : totals, dropped };
   for (const r of rows) {
-    const sent = num(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
+    const sent = num2(r, /^(events_?sent|events_?out|sent|events_?written|written)$/i);
     if (sent === void 0)
       continue;
-    return { sent, dropped: num(r, /^(events_?dropped|dropped(_?events)?)$/i) };
+    return { sent, dropped: num2(r, /^(events_?dropped|dropped(_?events)?)$/i) };
   }
   return void 0;
 }
@@ -2916,7 +3036,8 @@ var STATUS_WORD = {
   failed: "failed",
   completed_with_errors: "finished with errors",
   canceled: "was stopped",
-  test: "test alert"
+  test: "test alert",
+  restore_ready: "restore ready"
 };
 var DELIVERY_WORD = { direct: "Direct to Stream", lake: "Lake cache", search: "Search only" };
 function deliveryWord(c) {
@@ -4537,8 +4658,8 @@ var DEST_KIND_LABEL = {
   search: "Lakehouse dataset"
 };
 function routedText(outputs, plans = []) {
-  const ds2 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
-  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds2(o)}` : o).join(", ");
+  const ds3 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
+  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds3(o)}` : o).join(", ");
 }
 function describeDestination(d) {
   if (d.kind === "stream") {
@@ -4731,6 +4852,7 @@ function validateSetup(config, settings) {
   errors.push(...validateHistory(config));
   if (config.splunk) {
     errors.push(...splunkProblems(config.splunk, { verifyCounts: config.verifyCounts }));
+    errors.push(...restoreProblems(config.splunk, config, Date.now()));
     if (config.splunk.mode === "paged" && config.lateRecountMinutes)
       errors.push(config.splunk.api === "xsiam" ? "Migrate from Cortex XSIAM: Recount for late data doesn't work with XQL runs (each chunk is checked against its own query's count)." : `Migrate from ${jobTool(config.splunk)}: Recount for late data works with oneshot runs only (a job + pages run counts with each chunk's Splunk job).`);
   }
@@ -4989,8 +5111,8 @@ var KvStore = class {
   }
 };
 function normalizeKeyList(body) {
-  const list = Array.isArray(body) ? body : body?.items ?? body?.keys ?? [];
-  return list.map((k) => typeof k === "string" ? k : k?.key ?? k?.id).filter((k) => typeof k === "string");
+  const list2 = Array.isArray(body) ? body : body?.items ?? body?.keys ?? [];
+  return list2.map((k) => typeof k === "string" ? k : k?.key ?? k?.id).filter((k) => typeof k === "string");
 }
 var TARGET_SEP = "\n";
 function deliveryTarget(c) {
@@ -5043,6 +5165,7 @@ function summarize(run) {
     updatedAt: run.updatedAt,
     datasetId: run.config.lake?.datasetId ?? run.config.export?.datasetId,
     target: deliveryTarget(run.config),
+    ...run.config.splunk?.restore ? { restore: { indexes: run.config.splunk.restore.indexes, requestedAt: run.config.splunk.restore.requestedAt, ...run.restore ? { state: run.restore.state } : {} } } : {},
     query: run.config.query.slice(0, 2e3),
     finishedAt: run.finishedAt,
     alertOn: run.config.alert ? alertEvents(run.config.alert) : void 0,
@@ -5625,6 +5748,208 @@ async function runLateRecount(run, deps) {
   log(run, deps.now(), grew.length || failed ? "warn" : "info", `Late recount: ${describeLate(lc)}${failed ? ` ${failed} count ${failed === 1 ? "search" : "searches"} failed.` : ""}`);
 }
 
+// shared/engine/restore.ts
+var day = (ms2) => new Date(ms2).toISOString().slice(0, 10);
+var list = (a) => a.join(", ");
+var restoreConfig = (run) => run.config.splunk?.restore;
+function restoreHolding(run) {
+  return !!restoreConfig(run) && run.restore?.state !== "ready";
+}
+function restoreChoreDue(run, nowMs) {
+  const rc = restoreConfig(run);
+  if (!rc)
+    return false;
+  const st = run.restore;
+  if (TERMINAL.has(run.status))
+    return !st?.clearReminded;
+  return !!st?.readyAt && !st.expiryWarned && nowMs - st.readyAt > RESTORE_WARN_DAYS * 864e5;
+}
+function restoreChores(run, nowMs) {
+  const rc = restoreConfig(run);
+  if (!rc)
+    return;
+  const st = run.restore ??= { state: "waiting", since: nowMs, checks: 0 };
+  if (TERMINAL.has(run.status)) {
+    if (st.clearReminded)
+      return;
+    st.clearReminded = true;
+    const until = day(restoreExpiresAt(st.readyAt ?? rc.requestedAt));
+    log(run, nowMs, "info", `When you no longer need the restored data, clear the DDAA restore of ${list(rc.indexes)} in Splunk (Settings \u203A Indexes \u203A the index \u203A Restore \u203A Clear), or press Clear restore on this run. Splunk removes it by itself around ${until}.`);
+    return;
+  }
+  if (st.readyAt && !st.expiryWarned && nowMs - st.readyAt > RESTORE_WARN_DAYS * 864e5) {
+    st.expiryWarned = true;
+    log(run, nowMs, "warn", `The restored DDAA data goes away around ${day(restoreExpiresAt(st.readyAt))} (${RESTORE_KEEP_DAYS} days after it became searchable), and this run is still copying. Chunks not done by then find nothing.`);
+  }
+}
+async function readJob(deps, id) {
+  let status;
+  try {
+    status = await deps.api.jobStatus(id);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404)
+      return { state: "error", error: "The search no longer exists." };
+    return { state: "running" };
+  }
+  if (!isTerminalJobStatus(status))
+    return { state: "running" };
+  if (status !== "completed")
+    return { state: "error", error: await deps.api.jobFailureReason(id).catch(() => void 0) ?? `The search ${status}.` };
+  try {
+    return { state: "done", rows: (await deps.api.results(id, 100)).rows };
+  } catch (e) {
+    return { state: "error", error: errMessage(e) };
+  }
+}
+function failRestore(run, st, now, message) {
+  st.state = "failed";
+  st.error = message;
+  delete st.countJob;
+  delete st.statusJobs;
+  run.status = "failed";
+  run.finishedAt = now;
+  log(run, now, "error", message);
+  return "failed";
+}
+async function markRestoreReady(run, deps, by) {
+  const rc = restoreConfig(run);
+  const now = deps.now();
+  const st = run.restore ??= { state: "waiting", since: now, checks: 0 };
+  st.state = "ready";
+  st.readyAt = now;
+  st.readyBy = by;
+  delete st.countJob;
+  delete st.statusJobs;
+  const n3 = st.lastCount;
+  const why = by === "status" ? "Splunk reports Success" : by === "user" ? "you chose Start copying now" : `the count rose to ${n3?.toLocaleString("en-US")} events and held`;
+  const message = `"${run.config.name}": the DDAA restore of ${list(rc.indexes)} is searchable (${why}). Copying now. Splunk keeps it until about ${day(restoreExpiresAt(now))}.`;
+  log(run, now, "info", `Restore ready: ${why}. Copying now; Splunk keeps the restored data until about ${day(restoreExpiresAt(now))}.`);
+  const notify = run.config.alert?.notify ?? [];
+  if (!notify.length)
+    return;
+  try {
+    const r = await queueAlert(deps.api, run, notify, now, { status: "restore_ready", message }, deps.markAlertSearches);
+    st.alerted = { at: now, notified: r.ready.map((t) => t.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
+    if (r.ready.length)
+      log(run, now, "info", `Restore-ready alert queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}).`);
+    if (r.problems.length)
+      log(run, now, "warn", `Could not send the restore-ready alert to ${r.problems.join("; ")}.`);
+  } catch (e) {
+    st.alerted = { at: now, error: errMessage(e) };
+    log(run, now, "warn", `Could not send the restore-ready alert: ${errMessage(e)}.`);
+  }
+}
+async function stepRestore(run, deps) {
+  const rc = restoreConfig(run);
+  const now = deps.now();
+  const st = run.restore ??= { state: "waiting", since: now, checks: 0 };
+  if (st.state === "ready")
+    return "ready";
+  if (st.state === "failed")
+    return "failed";
+  if (!st.checks && !st.countJob && !st.nextAt) {
+    log(run, now, "info", `Waiting for the DDAA restore of ${list(rc.indexes)} (${rc.via === "app" ? "asked for by the app" : "asked for in Splunk Web"}). The run checks Splunk every ${rc.pollMinutes} minutes and gives up after ${rc.maxWaitHours} hours; Splunk takes up to 24.`);
+  }
+  if (now - st.since > rc.maxWaitHours * 36e5) {
+    return failRestore(run, st, now, `The DDAA restore was not searchable after ${rc.maxWaitHours} hours (last count ${st.lastCount?.toLocaleString("en-US") ?? "none"}). Check its status in Splunk (Settings \u203A Indexes \u203A the index \u203A Restore), then Retry the run, or start a new one with a longer wait.`);
+  }
+  const { earliest, latest } = run.config;
+  if (!st.countJob && !st.statusJobs && now >= (st.nextAt ?? 0)) {
+    const calls = 1 + (rc.statusDataset ? rc.indexes.length : 0);
+    if (deps.canSpend && !deps.canSpend(calls + 1))
+      return "wait";
+    try {
+      st.countJob = await deps.api.createJob(restoreCountQuery(rc.countDataset, rc.indexes), earliest, latest);
+      if (rc.statusDataset) {
+        st.statusJobs = {};
+        for (const idx of rc.indexes)
+          st.statusJobs[idx] = await deps.api.createJob(ddaaQuery(rc.statusDataset, idx), earliest, latest);
+      }
+    } catch (e) {
+      st.error = `Could not start the restore check: ${errMessage(e)}`;
+      st.nextAt = now + rc.pollMinutes * 6e4;
+      log(run, now, "warn", st.error);
+    }
+    return "wait";
+  }
+  if (!st.countJob && !st.statusJobs)
+    return "wait";
+  const reads = [];
+  if (st.countJob)
+    reads.push({ read: await readJob(deps, st.countJob) });
+  for (const [idx, id] of Object.entries(st.statusJobs ?? {}))
+    reads.push({ index: idx, read: await readJob(deps, id) });
+  if (reads.some((r) => r.read.state === "running"))
+    return "wait";
+  delete st.countJob;
+  delete st.statusJobs;
+  st.checks += 1;
+  st.nextAt = now + rc.pollMinutes * 6e4;
+  delete st.error;
+  const statuses = reads.filter((r) => r.index);
+  for (const r of statuses) {
+    if (r.read.state !== "done")
+      continue;
+    const e = statusForRange(readRestores(r.read.rows), earliest, latest);
+    if (!e?.status)
+      continue;
+    (st.splunk ??= {})[r.index] = e.status;
+    if (e.id)
+      (st.ids ??= {})[r.index] = e.id;
+  }
+  const bad = Object.entries(st.splunk ?? {}).find(([, s]) => s === "Failed" || s === "Expired" || s === "Cleared");
+  if (bad)
+    return failRestore(run, st, now, `Splunk reports the DDAA restore of ${bad[0]} as ${bad[1]}. Restore it again in Splunk (or with the walkthrough on New run), then Retry this run.`);
+  const count = reads.find((r) => !r.index).read;
+  if (count.state === "done") {
+    const n3 = Number(count.rows[0]?.n ?? 0);
+    if (Number.isFinite(n3)) {
+      const v = countSaysReady(rc.baseline ?? 0, st.lastCount, n3, st.stable ?? 0);
+      st.lastCount = n3;
+      st.stable = v.stable;
+      if (rc.indexes.every((i) => st.splunk?.[i] === "Success")) {
+        await markRestoreReady(run, deps, "status");
+        return "ready";
+      }
+      if (v.ready) {
+        await markRestoreReady(run, deps, "count");
+        return "ready";
+      }
+    }
+  } else if (count.state === "error") {
+    st.error = `The restore check's count failed: ${count.error}`;
+    if (st.checks === 1 || st.checks % 6 === 0)
+      log(run, now, "warn", st.error);
+  }
+  if (statuses.length && rc.indexes.every((i) => st.splunk?.[i] === "Success")) {
+    await markRestoreReady(run, deps, "status");
+    return "ready";
+  }
+  return "wait";
+}
+async function clearRestore(run, deps) {
+  const rc = restoreConfig(run);
+  const now = deps.now();
+  if (!rc)
+    return;
+  const st = run.restore ??= { state: "waiting", since: now, checks: 0 };
+  if (!rc.clearDataset) {
+    st.cleared = { at: now, error: "This connection has no Clear call. Clear the restore in Splunk Web." };
+    log(run, now, "warn", st.cleared.error);
+    return;
+  }
+  const problems = [];
+  for (const idx of rc.indexes) {
+    try {
+      await deps.api.createJob(ddaaQuery(rc.clearDataset, idx, { restoreId: st.ids?.[idx] ?? rc.restoreIds?.[idx] ?? "" }), run.config.earliest, run.config.latest);
+    } catch (e) {
+      problems.push(`${idx}: ${errMessage(e)}`);
+    }
+  }
+  st.cleared = { at: now, ...problems.length ? { error: problems.join("; ") } : {} };
+  log(run, now, problems.length ? "warn" : "info", problems.length ? `Clear restore: Splunk didn't take it for ${problems.join("; ")}. Clear it in Splunk Web.` : `Clear restore sent for ${list(rc.indexes)}. Splunk clears it in the background; check Settings \u203A Indexes \u203A Restore.`);
+}
+
 // shared/engine/stream.ts
 function routingOf(run, s) {
   return routedTargets(run.config).find((t) => t.key === s.key)?.send.routing;
@@ -5688,8 +6013,8 @@ async function checkCleanupLive(run, deps) {
     delete s.cleanupCheckAt;
     s.cleanupLiveAt = now;
     const gone = [s.written ? `Route ${s.routeId} is disabled` : `Route ${s.routeId}`, ...s.written ? [] : [...s.routerId ? [`Output Router ${s.routerId}`] : [], ...(s.removedOutputs ?? []).map((id) => `Cribl Lake Destination ${id}`)]];
-    const list = s.written ? gone[0] : `${gone.join(", ")} ${gone.length === 1 ? "is" : "are"} gone`;
-    log(run, now, "info", s.cleanupBaseVersion ? `Cleanup is live in Stream: ${list} in Worker Group ${s.group} (version ${live.slice(0, 7)}).` : `Cleanup is committed in Worker Group ${s.group}. The app can't read which version the group runs; make sure ${s.group} is deployed.`);
+    const list2 = s.written ? gone[0] : `${gone.join(", ")} ${gone.length === 1 ? "is" : "are"} gone`;
+    log(run, now, "info", s.cleanupBaseVersion ? `Cleanup is live in Stream: ${list2} in Worker Group ${s.group} (version ${live.slice(0, 7)}).` : `Cleanup is committed in Worker Group ${s.group}. The app can't read which version the group runs; make sure ${s.group} is deployed.`);
   }
 }
 function routingWait(run, s, now, e, what) {
@@ -6046,7 +6371,8 @@ async function stepRun(input, deps) {
   const cleanupDue = TERMINAL.has(input.status) && routingCleanupDue(input, deps.now());
   const lateDue = TERMINAL.has(input.status) && lateRecountDue(input, deps.now());
   const arrival = TERMINAL.has(input.status) && arrivalDue(input, deps.now());
-  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival)
+  const restoreChore = restoreChoreDue(input, deps.now());
+  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore)
     return { run: input, changed: false };
   const run = clone(input);
   const before = JSON.stringify(run);
@@ -6054,7 +6380,7 @@ async function stepRun(input, deps) {
   run.startedAt ??= now;
   try {
     await retryCancels(run, deps);
-    if ((run.status === "running" || run.status === "waiting_to_send" && run.cache?.sendRequested) && routingPending(run).length && !waitingToStart(run, now)) {
+    if ((run.status === "running" || run.status === "waiting_to_send" && run.cache?.sendRequested) && routingPending(run).length && !waitingToStart(run, now) && !restoreHolding(run)) {
       const ready = await setupStreamRouting(run, deps);
       if (!ready)
         return finishAfterAlert(run, before, now, deps);
@@ -6063,6 +6389,13 @@ async function stepRun(input, deps) {
       if (!run.log.some((l) => l.message.startsWith("Starts at")))
         log(run, now, "info", `Starts at ${new Date(run.startAt).toISOString().replace("T", " ").slice(0, 16)} UTC.`);
       return finish(run, before, now, deps);
+    }
+    if (run.status === "running" && restoreHolding(run)) {
+      const r = await stepRestore(run, deps);
+      if (r === "failed")
+        return finishAfterAlert(run, before, now, deps);
+      if (r === "wait")
+        return finish(run, before, now, deps);
     }
     if (run.status === "running" || run.status === "paused") {
       if (run.status === "running" && run.cache && run.config.lake && run.cache.create !== "completed") {
@@ -6129,6 +6462,8 @@ async function stepRun(input, deps) {
     }
     if (TERMINAL.has(run.status) && finishAlertDue(run))
       await raiseAlert(run, deps);
+    if (restoreChoreDue(run, deps.now()))
+      restoreChores(run, deps.now());
     if (TERMINAL.has(run.status) && lateRecountDue(run, deps.now()))
       await runLateRecount(run, deps);
   } catch (e) {
@@ -6149,6 +6484,8 @@ async function finishAfterAlert(run, before, now, deps) {
   }
   if (TERMINAL.has(run.status) && finishAlertDue(run))
     await raiseAlert(run, deps).catch(() => void 0);
+  if (restoreChoreDue(run, deps.now()))
+    restoreChores(run, deps.now());
   await postStageMessage(run, deps).catch(() => void 0);
   return finish(run, before, now, deps);
 }
@@ -7057,6 +7394,10 @@ async function applyCommand(input, cmd, deps) {
       break;
     }
     case "retry": {
+      if (run.restore?.state === "failed")
+        run.restore = { state: "waiting", since: now, checks: 0 };
+      if (run.restore)
+        delete run.restore.clearReminded;
       let n3 = 0;
       for (const c of run.chunks) {
         if (c.status === "failed" || c.status === "canceled" || c.status === "pending" || c.status === "launching") {
@@ -7216,6 +7557,30 @@ async function applyCommand(input, cmd, deps) {
       const r = await refreshCounts(run, deps);
       run.countsRefresh = { at: now, ...r };
       log(run, now, "info", r.updated || r.missing ? `Refresh counts from Cribl: updated ${r.updated} ${r.updated === 1 ? "chunk" : "chunks"}${r.missing ? `; Cribl no longer has statistics for ${r.missing}` : ""}.` : "Refresh counts from Cribl: nothing to update.");
+      break;
+    }
+    case "restoreReady": {
+      if (!restoreConfig(run) || run.restore?.state === "ready" || run.status !== "running")
+        break;
+      for (const id of [run.restore?.countJob, ...Object.values(run.restore?.statusJobs ?? {})])
+        if (id)
+          await deps.api.cancelJob(id).catch(() => void 0);
+      await markRestoreReady(run, deps, "user");
+      break;
+    }
+    case "restoreFailed": {
+      if (!restoreConfig(run) || run.restore?.state === "ready" || run.status !== "running")
+        break;
+      run.restore = { ...run.restore ?? { since: now, checks: 0 }, state: "failed", error: `Marked failed by ${cmd.by ?? "user"}.` };
+      delete run.restore.countJob;
+      delete run.restore.statusJobs;
+      run.status = "failed";
+      run.finishedAt = now;
+      log(run, now, "error", `The DDAA restore was marked failed by ${cmd.by ?? "user"} (Splunk Web shows Failed or Expired). Restore it again, then Retry.`);
+      break;
+    }
+    case "clearRestore": {
+      await clearRestore(run, deps);
       break;
     }
     case "deleteCache": {

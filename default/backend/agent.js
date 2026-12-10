@@ -658,7 +658,7 @@ function vendorRunQuery(cfg) {
   const { stream } = resolve(cfg);
   if (!stream)
     throw new Error(`Unknown tool ${cfg.vendor}.`);
-  const ds2 = datasetIdFor(cfg.provider, stream.id);
+  const ds3 = datasetIdFor(cfg.provider, stream.id);
   const q = stream.query ? (stream.query.wrap ? stream.query.wrap(cfg.query) : cfg.query.trim()) || stream.query.default || "" : "";
   const args = [
     ...stream.query ? [kqlArg("query", encodeValue(q, stream.query.encode))] : [],
@@ -666,7 +666,7 @@ function vendorRunQuery(cfg) {
     `startTime='${timeToken("earliest", stream.time)}'`,
     `endTime='${timeToken("latest", stream.time)}'`
   ];
-  return `dataset=${JSON.stringify(ds2)} ${args.join(" ")}${stream.transform}`;
+  return `dataset=${JSON.stringify(ds3)} ${args.join(" ")}${stream.transform}`;
 }
 function xsiamJobConfig(cfg) {
   const p = cfg.provider;
@@ -715,6 +715,45 @@ function vendorProblems(cfg) {
   return out;
 }
 
+// shared/ddaa.ts
+var RESTORE_KEEP_DAYS = 30;
+var DDAA_ARGS = { index: "index", start: "startTime", end: "endTime", email: "email", id: "restoreId" };
+var kqlArg2 = (name, value) => `${name}='${value.replace(/'/g, "%27")}'`;
+var ds = (id) => `dataset=${JSON.stringify(id)}`;
+function ddaaQuery(dataset, index, extra = {}) {
+  const role = dataset.replace(/^.*_(ddaa_\w+)$/, "$1");
+  const parts = [ds(dataset), kqlArg2(DDAA_ARGS.index, index)];
+  if (role !== "ddaa_status" && role !== "ddaa_clear")
+    parts.push(`${DDAA_ARGS.start}='{{earliest:epoch}}'`, `${DDAA_ARGS.end}='{{latest:epoch}}'`);
+  if (role === "ddaa_restore")
+    parts.push(kqlArg2(DDAA_ARGS.email, extra.email ?? ""));
+  if (role === "ddaa_clear")
+    parts.push(kqlArg2(DDAA_ARGS.id, extra.restoreId ?? ""));
+  return parts.join(" ");
+}
+function restoreExpiresAt(readyAtMs) {
+  return readyAtMs + RESTORE_KEEP_DAYS * 864e5;
+}
+function restoreProblems(s, range, nowMs2) {
+  const rc = s.restore;
+  if (!rc)
+    return [];
+  const out = [];
+  if (!rc.indexes.length)
+    out.push("Restore from DDAA: pick the archived indexes to restore (What to copy).");
+  if (!rc.requestedAt)
+    out.push('Restore from DDAA: press Restore in the walkthrough, or restore in Splunk Web and tick "I requested the restore".');
+  if (!rc.countDataset)
+    out.push("Restore from DDAA: connect to Splunk first, so the run can check when the restore is done.");
+  if (range.latest * 1e3 > nowMs2)
+    out.push("Restore from DDAA: archived data is in the past, so end the time range before now.");
+  if (!(rc.pollMinutes >= 1))
+    out.push("Restore from DDAA: check Splunk at least every 1 minute or more.");
+  if (!(rc.maxWaitHours >= 1))
+    out.push("Restore from DDAA: wait at least 1 hour for the restore.");
+  return out;
+}
+
 // shared/splunk.ts
 var SPLUNK_PARAMS = { spl: "query", start: "startTime", end: "endTime", sid: "sid", offset: "offset", count: "count" };
 var SPLUNK_PAGE_DEFAULT = 1e4;
@@ -743,36 +782,36 @@ function encodeSpl(spl) {
   return spl.replace(/%/g, "%25").replace(/&/g, "%26").replace(/\+/g, "%2B").replace(/'/g, "%27");
 }
 var arg = (name, value) => `${name}='${value.replace(/'/g, "%27")}'`;
-var ds = (id) => `dataset=${JSON.stringify(id)}`;
+var ds2 = (id) => `dataset=${JSON.stringify(id)}`;
 function cleanupStage() {
   return ` | extend _time=coalesce(todouble(${SPLUNK_TIME_FIELD}), _time) | project-away ${[SPLUNK_TIME_FIELD, ...SPLUNK_INTERNAL_FIELDS].join(", ")}`;
 }
 function oneshotQuery(s) {
   const p = params(s);
-  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'${cleanupStage()}`;
+  return `${ds2(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'${cleanupStage()}`;
 }
 function pagedQuery(s) {
   if (isXsiam(s))
-    return `${ds(s.resultsDataset ?? "")}${xsiamCleanup()}`;
-  return `${ds(s.resultsDataset ?? "")}${cleanupStage()}`;
+    return `${ds2(s.resultsDataset ?? "")}${xsiamCleanup()}`;
+  return `${ds2(s.resultsDataset ?? "")}${cleanupStage()}`;
 }
 function splunkRunQuery(s) {
   return s.mode === "paged" ? pagedQuery(s) : oneshotQuery(s);
 }
 function jobQuery(s) {
   if (isXsiam(s))
-    return `${ds(s.dataset)} ${kqlArg("query", templateValue(s.spl.trim()))} startTime='{{earliest:epoch_ms}}' endTime='{{latest:epoch_ms}}'`;
+    return `${ds2(s.dataset)} ${kqlArg("query", templateValue(s.spl.trim()))} startTime='{{earliest:epoch_ms}}' endTime='{{latest:epoch_ms}}'`;
   const p = params(s);
-  return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'`;
+  return `${ds2(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'`;
 }
 function statusQuery(s, sid) {
-  return `${ds(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
+  return `${ds2(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
 }
 function pageQuery(s, sid, offset, size) {
   if (isXsiam(s))
-    return `${ds(s.resultsDataset ?? "")} ${arg("sid", sid)}${xsiamCleanup()}`;
+    return `${ds2(s.resultsDataset ?? "")} ${arg("sid", sid)}${xsiamCleanup()}`;
   const p = params(s);
-  return `${ds(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
+  return `${ds2(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
 }
 function pageRowCap(config) {
   const d = config.delivery;
@@ -1411,13 +1450,13 @@ function withTimeArgs(query, datasetId, params2) {
   const at = m.index + m[0].length;
   return `${query.slice(0, at)} ${args}${query.slice(at)}`;
 }
-function providerAdvice(query, ds2, p) {
-  const params2 = endpointParams(p, ds2.enabledEndpoints);
+function providerAdvice(query, ds3, p) {
+  const params2 = endpointParams(p, ds3.enabledEndpoints);
   const missing = params2.filter((x) => !x.reserved && !setsParam(query, x.name)).map((x) => x.name);
   const time = params2.filter((x) => x.time && !x.reserved);
   const reserved = params2.filter((x) => x.reserved).map((x) => `\${${x.name}}`);
   const takes = params2.length ? `Its endpoint takes ${params2.map((x) => `${x.name}${x.time ? ` (${x.time} time)` : ""}`).join(", ")}.` : "Its endpoint takes no arguments, so no time range either:";
-  const head = `${ds2.id} is a Generic HTTP API dataset (provider ${p.id}). ${takes}`;
+  const head = `${ds3.id} is a Generic HTTP API dataset (provider ${p.id}). ${takes}`;
   if (reserved.length) {
     return { level: "warning", params: params2, missing, message: `${head} It uses ${reserved.join(" and ")}, which Cribl refuses for a provider ("must be set to exact values by Provider"). Rename them in the provider, for example \${startTime} and \${endTime}, then pass them with {{earliest}} and {{latest}}.` };
   }
@@ -1431,7 +1470,7 @@ function providerAdvice(query, ds2, p) {
   }
   const missingTime = time.filter((x) => missing.includes(x.name));
   if (missingTime.length) {
-    const fix = withTimeArgs(query, ds2.id, missingTime);
+    const fix = withTimeArgs(query, ds3.id, missingTime);
     return {
       level: "warning",
       params: params2,
@@ -2926,15 +2965,15 @@ var UNIT_WORD = {
 };
 var MAX_LAKE_PARTITIONS = 3;
 var HIGH_CARDINALITY = /^(account_?id|accountid|host(name)?|ip|src_?ip|dest_?ip|user(name)?|id|uid|guid|file|path)$/i;
-function partitionAdvice(ds2) {
-  const kind = `${ds2.type ?? ""} ${ds2.provider ?? ""}`;
-  if (ds2.lakehouse)
+function partitionAdvice(ds3) {
+  const kind = `${ds3.type ?? ""} ${ds3.provider ?? ""}`;
+  if (ds3.lakehouse)
     return { coarse: false, summary: "Lakehouse dataset: indexed by time.", securityLake: false, partitions: [] };
-  if (/cribl_lake/i.test(kind) && !ds2.path) {
+  if (/cribl_lake/i.test(kind) && !ds3.path) {
     return { coarse: false, summary: "Cribl Lake dataset: partitioned by hour.", securityLake: false, criblLake: true, partitions: [] };
   }
-  const layout = parsePartitionPath(ds2.path);
-  const securityLake = /^aws-security-data-lake-/i.test(ds2.bucket ?? "") || /eventDay=/i.test(ds2.path ?? "") || /security.?lake/i.test(kind);
+  const layout = parsePartitionPath(ds3.path);
+  const securityLake = /^aws-security-data-lake-/i.test(ds3.bucket ?? "") || /eventDay=/i.test(ds3.path ?? "") || /security.?lake/i.test(kind);
   if (!layout) {
     if (!securityLake)
       return { coarse: false, summary: "Partitioning not known.", securityLake, partitions: [] };
@@ -2972,8 +3011,8 @@ function runDestinations(config) {
   return config.send ? [{ id: "d1", kind: "stream", send: config.send }] : [];
 }
 function routedText(outputs, plans = []) {
-  const ds2 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
-  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds2(o)}` : o).join(", ");
+  const ds3 = (o) => plans.find((p) => lakeOutputId(p.datasetId) === o)?.datasetId ?? o.slice(LAKE_OUTPUT_PREFIX.length);
+  return outputs.map((o) => o.startsWith(LAKE_OUTPUT_PREFIX) ? `Lake dataset ${ds3(o)}` : o).join(", ");
 }
 function describeDestination(d) {
   if (d.kind === "stream") {
@@ -3061,6 +3100,12 @@ function progressCadence(alert) {
     minutes: clampInt(alert?.progressEveryMinutes, PROGRESS_MINUTES_RANGE, PROGRESS_EVERY_MINUTES)
   };
 }
+var ALERTS_LAKE = "default";
+var ALERTS_RETENTION_DAYS = 30;
+var ALERT_LEAD_MS = 6e4;
+var ALERT_EARLIEST = "-1h";
+var ALERT_LATEST = "now";
+var ALERT_DELAY_TEXT = "within about 1 to 3 minutes";
 var NOTIFY_TYPES = {
   webhook: "Webhook",
   slack: "Slack",
@@ -3069,14 +3114,93 @@ var NOTIFY_TYPES = {
   smtp: "Email",
   bulletin_message: "System Messages"
 };
+var SYSTEM_MESSAGES_TARGET = "system_notifications";
+var ALERT_SUBJECT = "Search Splitter";
+function plain(s) {
+  return s.replace(/\{\{|\}\}/g, "").replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+}
+var STATUS_WORD = {
+  progress: "progress",
+  completed: "finished",
+  failed: "failed",
+  completed_with_errors: "finished with errors",
+  canceled: "was stopped",
+  test: "test alert",
+  restore_ready: "restore ready"
+};
+var DELIVERY_WORD = { direct: "Direct to Stream", lake: "Lake cache", search: "Search only" };
+function deliveryWord(c) {
+  if (c.delivery === "export")
+    return `${c.export?.kind === "search" ? "Export to Lakehouse" : "Export to Lake"}${c.export?.datasetId ? ` (${c.export.datasetId})` : ""}`;
+  return DELIVERY_WORD[c.delivery] ?? c.delivery;
+}
+function alertText(run, override = {}) {
+  const leaves = run.chunks.filter((c) => c.status !== "split");
+  const done = leaves.filter((c) => c.status === "completed").length;
+  const failed = leaves.filter((c) => c.status === "failed").length;
+  const status = override.status ?? run.status;
+  const name = plain(run.config.name) || "Run";
+  const line2 = plain(override.message ?? alertMessage({ status: run.status, config: { ...run.config, name } }, done, leaves.length, failed));
+  const word = STATUS_WORD[status] ?? status.replaceAll("_", " ");
+  if (status === "test") {
+    return { message: `${ALERT_SUBJECT}: ${line2}`, subject: `${ALERT_SUBJECT}: test alert`, body: `${line2}
+No run was involved.` };
+  }
+  const ac = status === "completed" && run.arrivalCheck && run.arrivalCheck.state !== "pending" && run.arrivalCheck.state !== "running" ? run.arrivalCheck : void 0;
+  const lake = ac ? `Lake arrival: ${describeArrival(ac)}` : "";
+  const lakeBad = ac ? arrivalState(ac) === "fail" : false;
+  const body = [
+    line2,
+    ...lake ? [lake.replace(/[\r\n]+/g, " ").replace(/\{\{|\}\}/g, "")] : [],
+    `Chunks: ${done} of ${leaves.length} done${failed ? `, ${failed} failed` : ""}.`,
+    `Delivery: ${deliveryWord(run.config)}.`,
+    `Run id: ${run.id}.`,
+    "Open Search Splitter, Runs, for details."
+  ].join("\n");
+  const lakeShort = lakeBad ? " Some events are not in Lake yet: see the run's Validation tab." : "";
+  return { message: `${ALERT_SUBJECT}: ${line2}${lakeShort}`, subject: `${ALERT_SUBJECT}: "${name}" ${word}${lakeBad ? ", events missing in Lake" : ""}`, body };
+}
+function alertTargets(targets) {
+  const isBell = (t2) => t2.id === SYSTEM_MESSAGES_TARGET || t2.type === "bulletin_message";
+  return targets.some((t2) => !isBell(t2)) ? targets.filter((t2) => !isBell(t2)) : targets;
+}
 function pickableTargets(all) {
   return all.filter((t2) => t2.id && NOTIFY_TYPES[t2.type]).sort((a, b) => Number(b.type === "bulletin_message") - Number(a.type === "bulletin_message") || a.id.localeCompare(b.id));
+}
+function fnv(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h.toString(36);
+}
+function notifyKey(t2) {
+  const base = t2.id.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "target";
+  const to = normalizeRecipients(t2.to);
+  return to ? `${base}_${fnv(to)}` : base;
 }
 function normalizeRecipients(to) {
   return (to ?? "").split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean).join(",");
 }
+function alertId(runId, nowMs2) {
+  return `a${Math.floor(nowMs2).toString(36)}${fnv(runId)}`;
+}
+function alertSavedSearchId(alert) {
+  return `${ALERT_SEARCH_PREFIX}${alert}`;
+}
+function alertNotificationId(t2, alert) {
+  return `${alertSavedSearchId(alert)}__${notifyKey(t2)}_notify`;
+}
 function targetOfChannel(channel) {
   return channel.slice(ALERT_SEARCH_PREFIX.length).replace(/^[0-9a-z]+__/, "").replace(/_notify$/, "");
+}
+function alertFireAt(nowMs2) {
+  return Math.ceil((nowMs2 + ALERT_LEAD_MS) / 6e4) * 6e4;
+}
+function onceCron(atMs) {
+  const d = new Date(atMs);
+  return `${d.getUTCMinutes()} ${d.getUTCHours()} ${d.getUTCDate()} ${d.getUTCMonth() + 1} *`;
 }
 function validateNotify(targets) {
   const out = [];
@@ -3092,6 +3216,71 @@ function validateNotify(targets) {
     }
   }
   return out;
+}
+function notifyEventQuery(run, alert, nowSec, override = {}) {
+  const leaves = run.chunks.filter((c) => c.status !== "split");
+  const done = leaves.filter((c) => c.status === "completed").length;
+  const failed = leaves.filter((c) => c.status === "failed").length;
+  const fields = [
+    `_time=${Math.floor(nowSec)}`,
+    `sourcetype=${kqlString("search_splitter:alert")}`,
+    `run_id=${kqlString(run.id)}`,
+    `run_name=${kqlString(run.config.name)}`,
+    `status=${kqlString(override.status ?? run.status)}`,
+    `delivery=${kqlString(run.config.delivery)}`,
+    `chunks=${leaves.length}`,
+    `chunks_completed=${done}`,
+    `chunks_failed=${failed}`,
+    `alert_id=${kqlString(alert)}`,
+    `message=${kqlString(override.message ?? alertMessage(run, done, leaves.length, failed))}`
+  ];
+  return `print ${fields.join(", ")} | export to lake ${ALERTS_DATASET}`;
+}
+function alertMessage(run, done, total, failed) {
+  const name = `"${run.config.name}"`;
+  if (run.status === "completed")
+    return `${name} finished: ${done} of ${total} chunks.`;
+  if (run.status === "failed")
+    return `${name} failed: ${done} of ${total} chunks done${failed ? `, ${failed} failed` : ""}.`;
+  if (run.status === "completed_with_errors")
+    return `${name} finished with errors: ${failed} of ${total} chunks failed.`;
+  return `${name} ${run.status === "canceled" ? "was stopped" : run.status.replaceAll("_", " ")}: ${done} of ${total} chunks done.`;
+}
+function alertSavedSearchName(runName, alert) {
+  const name = runName.replace(/[^a-zA-Z0-9 _-]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  return `Search Splitter alert ${name ? `${name} ` : ""}${alert}`.slice(0, 256);
+}
+function alertSavedSearch(alert, runName, nowMs2) {
+  return {
+    id: alertSavedSearchId(alert),
+    name: alertSavedSearchName(runName, alert),
+    description: "Created by the Search Splitter app for one run alert. It runs once, a minute or two after the run finishes, notifies the alert's targets, and the app deletes it about 30 minutes later.",
+    query: `dataset=${kqlString(ALERTS_DATASET)} | where alert_id == ${kqlString(alert)} | project message, run_id`,
+    earliest: ALERT_EARLIEST,
+    latest: ALERT_LATEST,
+    schedule: { enabled: true, cronSchedule: onceCron(alertFireAt(nowMs2)), tz: "UTC", jitterPercent: 0, keepLastN: 1, notifications: { disabled: false } }
+  };
+}
+function alertNotification(t2, alert, text) {
+  const savedQueryId = alertSavedSearchId(alert);
+  const to = normalizeRecipients(t2.to);
+  return {
+    id: alertNotificationId(t2, alert),
+    condition: "search",
+    disabled: false,
+    conf: { savedQueryId, triggerType: "resultsCount", triggerComparator: ">", triggerCount: 0, message: text.message },
+    targets: [t2.id],
+    // includeResults off: the text is already in the message, so no result table is attached or inlined.
+    targetConfigs: [
+      t2.type === "smtp" ? { id: t2.id, conf: { includeResults: false, emailRecipient: { to }, subject: text.subject, body: text.body } } : { id: t2.id, conf: { includeResults: false } }
+    ]
+  };
+}
+function describeTarget(t2) {
+  if (t2.id === SYSTEM_MESSAGES_TARGET || t2.type === "bulletin_message")
+    return "System Messages (the Cribl notification bell)";
+  const kind = NOTIFY_TYPES[t2.type ?? ""] ?? "Target";
+  return `${kind} ${t2.id}${t2.type === "smtp" && t2.to ? ` (to ${normalizeRecipients(t2.to)})` : ""}`;
 }
 var TEST_ALERT_PREFIX = "testalert";
 function isTestAlertId(id) {
@@ -3375,6 +3564,9 @@ var clone = (v) => JSON.parse(JSON.stringify(v));
 function isChunkTerminal(c) {
   return c.status === "completed" || c.status === "failed" || c.status === "canceled" || c.status === "split";
 }
+function errMessage(e) {
+  return e instanceof Error ? e.message : String(e);
+}
 function resetChunk(c) {
   c.tries = Math.max(c.tries ?? 0, c.attempts);
   c.status = "pending";
@@ -3414,6 +3606,42 @@ function rememberCancel(run, jobId) {
 }
 var TERMINAL = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
 var THROTTLE_RECOVER_MS = 2 * 6e4;
+
+// shared/engine/alerts.ts
+async function queueAlert(api, run, targets, nowMs2, override, mark) {
+  const alert = alertId(run.id, nowMs2);
+  const savedId = alertSavedSearchId(alert);
+  const fireAt = alertFireAt(nowMs2);
+  const fail2 = (why) => ({ ready: [], problems: [why], savedId, fireAt });
+  await mark?.([savedId], nowMs2).catch(() => void 0);
+  await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
+  const nowSec = Math.floor(nowMs2 / 1e3);
+  try {
+    await api.createJob(notifyEventQuery(run, alert, nowSec, override), nowSec - 60, nowSec);
+  } catch (e) {
+    return fail2(`writing the alert event: ${errMessage(e)}`);
+  }
+  try {
+    await api.createSavedSearch(alertSavedSearch(alert, run.config.name, nowMs2));
+  } catch (e) {
+    return fail2(`creating the alert search ${savedId}: ${errMessage(e)}${notifyHint(e)}`);
+  }
+  const ready = [];
+  const problems = [];
+  const text = alertText(run, override);
+  for (const t2 of alertTargets(targets)) {
+    try {
+      await api.createSavedSearchNotification(savedId, alertNotification(t2, alert, text));
+      ready.push(t2);
+    } catch (e) {
+      problems.push(`${describeTarget(t2)}: ${errMessage(e)}${notifyHint(e)}`);
+    }
+  }
+  return { ready, problems, savedId, fireAt };
+}
+function notifyHint(e) {
+  return e instanceof ApiError && e.status === 403 ? " (the app needs the saved-search and notification grants in config/policies.yml, and notification targets need a license that includes them)" : "";
+}
 
 // shared/countCheck.ts
 function describeCheck(cc) {
@@ -3873,6 +4101,7 @@ function validateSetup(config, settings) {
   errors.push(...validateHistory(config));
   if (config.splunk) {
     errors.push(...splunkProblems(config.splunk, { verifyCounts: config.verifyCounts }));
+    errors.push(...restoreProblems(config.splunk, config, Date.now()));
     if (config.splunk.mode === "paged" && config.lateRecountMinutes)
       errors.push(config.splunk.api === "xsiam" ? "Migrate from Cortex XSIAM: Recount for late data doesn't work with XQL runs (each chunk is checked against its own query's count)." : `Migrate from ${jobTool(config.splunk)}: Recount for late data works with oneshot runs only (a job + pages run counts with each chunk's Splunk job).`);
   }
@@ -4182,8 +4411,8 @@ var KvStore = class {
   }
 };
 function normalizeKeyList(body) {
-  const list = Array.isArray(body) ? body : body?.items ?? body?.keys ?? [];
-  return list.map((k) => typeof k === "string" ? k : k?.key ?? k?.id).filter((k) => typeof k === "string");
+  const list2 = Array.isArray(body) ? body : body?.items ?? body?.keys ?? [];
+  return list2.map((k) => typeof k === "string" ? k : k?.key ?? k?.id).filter((k) => typeof k === "string");
 }
 var TARGET_SEP = "\n";
 function deliveryTarget(c) {
@@ -4236,6 +4465,7 @@ function summarize(run) {
     updatedAt: run.updatedAt,
     datasetId: run.config.lake?.datasetId ?? run.config.export?.datasetId,
     target: deliveryTarget(run.config),
+    ...run.config.splunk?.restore ? { restore: { indexes: run.config.splunk.restore.indexes, requestedAt: run.config.splunk.restore.requestedAt, ...run.restore ? { state: run.restore.state } : {} } } : {},
     query: run.config.query.slice(0, 2e3),
     finishedAt: run.finishedAt,
     alertOn: run.config.alert ? alertEvents(run.config.alert) : void 0,
@@ -4578,6 +4808,61 @@ function failureGroups(run) {
   return [...groups.entries()].map(([reason, chunks]) => ({ reason, chunks })).sort((a, b) => b.chunks.length - a.chunks.length);
 }
 
+// shared/engine/restore.ts
+var day = (ms3) => new Date(ms3).toISOString().slice(0, 10);
+var list = (a) => a.join(", ");
+var restoreConfig = (run) => run.config.splunk?.restore;
+async function markRestoreReady(run, deps2, by) {
+  const rc = restoreConfig(run);
+  const now = deps2.now();
+  const st = run.restore ??= { state: "waiting", since: now, checks: 0 };
+  st.state = "ready";
+  st.readyAt = now;
+  st.readyBy = by;
+  delete st.countJob;
+  delete st.statusJobs;
+  const n2 = st.lastCount;
+  const why = by === "status" ? "Splunk reports Success" : by === "user" ? "you chose Start copying now" : `the count rose to ${n2?.toLocaleString("en-US")} events and held`;
+  const message = `"${run.config.name}": the DDAA restore of ${list(rc.indexes)} is searchable (${why}). Copying now. Splunk keeps it until about ${day(restoreExpiresAt(now))}.`;
+  log(run, now, "info", `Restore ready: ${why}. Copying now; Splunk keeps the restored data until about ${day(restoreExpiresAt(now))}.`);
+  const notify = run.config.alert?.notify ?? [];
+  if (!notify.length)
+    return;
+  try {
+    const r = await queueAlert(deps2.api, run, notify, now, { status: "restore_ready", message }, deps2.markAlertSearches);
+    st.alerted = { at: now, notified: r.ready.map((t2) => t2.id), ...r.problems.length ? { error: r.problems.join("; ") } : {} };
+    if (r.ready.length)
+      log(run, now, "info", `Restore-ready alert queued for ${r.ready.map(describeTarget).join(", ")} (${ALERT_DELAY_TEXT}).`);
+    if (r.problems.length)
+      log(run, now, "warn", `Could not send the restore-ready alert to ${r.problems.join("; ")}.`);
+  } catch (e) {
+    st.alerted = { at: now, error: errMessage(e) };
+    log(run, now, "warn", `Could not send the restore-ready alert: ${errMessage(e)}.`);
+  }
+}
+async function clearRestore(run, deps2) {
+  const rc = restoreConfig(run);
+  const now = deps2.now();
+  if (!rc)
+    return;
+  const st = run.restore ??= { state: "waiting", since: now, checks: 0 };
+  if (!rc.clearDataset) {
+    st.cleared = { at: now, error: "This connection has no Clear call. Clear the restore in Splunk Web." };
+    log(run, now, "warn", st.cleared.error);
+    return;
+  }
+  const problems = [];
+  for (const idx of rc.indexes) {
+    try {
+      await deps2.api.createJob(ddaaQuery(rc.clearDataset, idx, { restoreId: st.ids?.[idx] ?? rc.restoreIds?.[idx] ?? "" }), run.config.earliest, run.config.latest);
+    } catch (e) {
+      problems.push(`${idx}: ${errMessage(e)}`);
+    }
+  }
+  st.cleared = { at: now, ...problems.length ? { error: problems.join("; ") } : {} };
+  log(run, now, problems.length ? "warn" : "info", problems.length ? `Clear restore: Splunk didn't take it for ${problems.join("; ")}. Clear it in Splunk Web.` : `Clear restore sent for ${list(rc.indexes)}. Splunk clears it in the background; check Settings \u203A Indexes \u203A Restore.`);
+}
+
 // shared/engine/stream.ts
 var CLEANUP_WATCH_MS = 24 * 36e5;
 function watchCleanup(s, now, checkNow = false) {
@@ -4818,6 +5103,10 @@ async function applyCommand(input, cmd, deps2) {
       break;
     }
     case "retry": {
+      if (run.restore?.state === "failed")
+        run.restore = { state: "waiting", since: now, checks: 0 };
+      if (run.restore)
+        delete run.restore.clearReminded;
       let n2 = 0;
       for (const c of run.chunks) {
         if (c.status === "failed" || c.status === "canceled" || c.status === "pending" || c.status === "launching") {
@@ -4977,6 +5266,30 @@ async function applyCommand(input, cmd, deps2) {
       const r = await refreshCounts(run, deps2);
       run.countsRefresh = { at: now, ...r };
       log(run, now, "info", r.updated || r.missing ? `Refresh counts from Cribl: updated ${r.updated} ${r.updated === 1 ? "chunk" : "chunks"}${r.missing ? `; Cribl no longer has statistics for ${r.missing}` : ""}.` : "Refresh counts from Cribl: nothing to update.");
+      break;
+    }
+    case "restoreReady": {
+      if (!restoreConfig(run) || run.restore?.state === "ready" || run.status !== "running")
+        break;
+      for (const id of [run.restore?.countJob, ...Object.values(run.restore?.statusJobs ?? {})])
+        if (id)
+          await deps2.api.cancelJob(id).catch(() => void 0);
+      await markRestoreReady(run, deps2, "user");
+      break;
+    }
+    case "restoreFailed": {
+      if (!restoreConfig(run) || run.restore?.state === "ready" || run.status !== "running")
+        break;
+      run.restore = { ...run.restore ?? { since: now, checks: 0 }, state: "failed", error: `Marked failed by ${cmd.by ?? "user"}.` };
+      delete run.restore.countJob;
+      delete run.restore.statusJobs;
+      run.status = "failed";
+      run.finishedAt = now;
+      log(run, now, "error", `The DDAA restore was marked failed by ${cmd.by ?? "user"} (Splunk Web shows Failed or Expired). Restore it again, then Retry.`);
+      break;
+    }
+    case "clearRestore": {
+      await clearRestore(run, deps2);
       break;
     }
     case "deleteCache": {
@@ -5736,8 +6049,8 @@ function routingFromSpec(r) {
     return { mode: "manual", outputs: [], cleanup: "remove" };
   return void 0;
 }
-function destinationsFromSpec(list, lakeId) {
-  return list.map((d, i) => {
+function destinationsFromSpec(list2, lakeId) {
+  return list2.map((d, i) => {
     const id = `d${i + 1}`;
     if (d.kind === "stream") {
       const routing = routingFromSpec(d);
@@ -7248,8 +7561,8 @@ var AGENT_TOOLS = [
     readOnly: true,
     inputSchema: { type: "object", properties: {} },
     async run(ctx) {
-      const ds2 = await ctx.api.searchDatasets();
-      return ok(ds2.map((d) => {
+      const ds3 = await ctx.api.searchDatasets();
+      return ok(ds3.map((d) => {
         const p = partitionAdvice(d);
         return { id: d.id, kind: datasetKind(d), type: d.type, provider: d.provider, ...d.type === HTTP_DATASET_TYPE ? { http: "Generic HTTP API: call check_http_dataset with the query before answering or planning (its provider may take no time range, so every chunk would return the same events). Pass the time range as arguments ({{earliest}}/{{latest}} or earliestTime()), and set spec.sourceLimit if the API caps events per call." } : {}, lakehouse: d.lakehouse, migratable: d.migratable, description: d.description, partitions: p.summary, ...p.coarse ? { repartition: `Coarser than an hour: suggest the Re-partition by hour goal (Export to Lake with eventTime ${p.eventTime ? `${p.eventTime.field}/${p.eventTime.unit}` : "<event time field>"}, Parquet) and 1-day chunks.` } : {} };
       }));
@@ -7410,8 +7723,8 @@ var AGENT_TOOLS = [
     readOnly: true,
     inputSchema: { type: "object", properties: {} },
     async run(ctx) {
-      const list = await ctx.store.templates();
-      return ok(list.map((t2) => ({ id: t2.id, name: t2.name, description: t2.description, rangeHours: Math.round(t2.rangeSeconds / 3600 * 10) / 10, settings: configSummary(t2.config), updatedAt: new Date(t2.updatedAt).toISOString() })));
+      const list2 = await ctx.store.templates();
+      return ok(list2.map((t2) => ({ id: t2.id, name: t2.name, description: t2.description, rangeHours: Math.round(t2.rangeSeconds / 3600 * 10) / 10, settings: configSummary(t2.config), updatedAt: new Date(t2.updatedAt).toISOString() })));
     }
   },
   {
