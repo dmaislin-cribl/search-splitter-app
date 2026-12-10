@@ -42,6 +42,614 @@ function assertAppId(id, what, action = "change") {
     throw new Error(`Refusing to ${action} ${what} ${String(id)}: the app only ${action}s its own (${APP_PREFIX}*).`);
 }
 
+// shared/vendors.ts
+var templateValue = (v) => v.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
+var kqlArg = (name, v) => `${name}='${v.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+var ARGS = ["query", "startTime", "endTime"];
+function timeStage(expr, unit) {
+  const v = unit === "iso" ? `todouble(todatetime(tostring(${expr})))` : `todouble(${expr})`;
+  const scaled = unit === "auto" ? `iff(${v} > 100000000000000000, ${v} / 1000000000.0, iff(${v} > 100000000000000, ${v} / 1000000.0, iff(${v} > 100000000000, ${v} / 1000.0, ${v})))` : unit === "ms" ? `${v} / 1000.0` : unit === "us" ? `${v} / 1000000.0` : unit === "ns" ? `${v} / 1000000000.0` : v;
+  return `extend _vt=${scaled} | where isnull(_vt) or _vt < todouble(latestTime()) | extend _time=iff(_vt > 0, _vt, _time)`;
+}
+var away = (fields) => `project-away ${[.../* @__PURE__ */ new Set(["_vt", ...ARGS, ...fields])].join(", ")}`;
+function normalizeUrl(input, opts) {
+  let t = input.trim();
+  if (!t)
+    return { error: `Enter the address, for example ${opts.example}.` };
+  if (/^http:\/\//i.test(t))
+    return { error: "Use https: Cribl Cloud calls the API over the internet." };
+  if (!/^https:\/\//i.test(t))
+    t = `https://${t}`;
+  let u;
+  try {
+    u = new URL(t);
+  } catch {
+    return { error: `That isn't an address. Enter it like ${opts.example}.` };
+  }
+  if (!u.hostname.includes("."))
+    return { error: `Enter the full host name, for example ${opts.example}.` };
+  const port = u.port || opts.defaultPort;
+  const path = opts.keepPath ? u.pathname.replace(/\/+$/, "") : "";
+  return { host: `https://${u.hostname}${port ? `:${port}` : ""}${path}` };
+}
+var required = (what) => (v) => v.trim() ? void 0 : `Enter ${what}.`;
+var ident = (what) => (v) => /^[A-Za-z_][\w.`]*$/.test(v.trim()) ? void 0 : `${what} must be a column name (letters, digits, _ and dots).`;
+var bearer = (label, help) => ({
+  id: "bearer",
+  label,
+  fields: [{ key: "token", label, secret: true, help, check: required("the token") }],
+  headers: (v) => [{ name: "Authorization", value: `Bearer ${v.token.trim()}` }]
+});
+function base64(s) {
+  let bin = "";
+  for (const b of new TextEncoder().encode(s))
+    bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+var basic = (userLabel = "User", passLabel = "Password", help) => ({
+  id: "basic",
+  label: `${userLabel} and ${passLabel.toLowerCase()}`,
+  fields: [{ key: "user", label: userLabel, check: required(userLabel.toLowerCase()) }, { key: "password", label: passLabel, secret: true, help, check: required(passLabel.toLowerCase()) }],
+  headers: (v) => [{ name: "Authorization", value: `Basic ${base64(`${v.user.trim()}:${v.password}`)}` }]
+});
+var NONE = { id: "none", label: "No sign-in", fields: [] };
+var EXABEAM_REGIONS = ["us-west", "us-east", "ca", "eu", "ch", "uk", "sg", "jp", "au"].map((r) => ({ id: r, label: `api.${r}.exabeam.cloud` }));
+var exabeamSearch = (id, signal, label, path, timeField, note2, example) => ({
+  id,
+  signal,
+  label,
+  method: "POST_BODY",
+  path,
+  body: 'JSON.stringify({filter: `${query}`, fields: ["*"], startTime: `${startTime}`, endTime: `${endTime}`, limit: 3000})',
+  dataField: "rows",
+  time: "iso",
+  limit: 3e3,
+  query: { label: "Exabeam filter", placeholder: example, help: "An Exabeam search filter, as in Search. Leave the time out: each chunk passes its own.", encode: "template" },
+  transform: ` | ${timeStage(timeField, "auto")} | ${away([])}`,
+  note: note2
+});
+var EXABEAM = {
+  id: "exabeam",
+  name: "Exabeam",
+  docs: "https://developers.exabeam.com/exabeam/reference/search",
+  description: "Copy events, alerts and cases out of Exabeam New-Scale (Search and Threat Center APIs), chunk by chunk. Each call returns at most 3,000, so busy chunks are split.",
+  backends: [{
+    id: "api",
+    label: "Exabeam New-Scale",
+    host: { key: "host", label: "Region", options: EXABEAM_REGIONS, default: "us-west", normalize: (v) => v ? { host: `https://api.${v}.exabeam.cloud` } : { error: "Choose your region." } },
+    auth: [{
+      id: "oauth",
+      label: "API key (client ID and secret)",
+      fields: [
+        { key: "clientId", label: "API key ID", help: "Settings \u203A API Keys \u203A Add API Key in Exabeam.", check: required("the API key ID") },
+        { key: "clientSecret", label: "API secret", secret: true, check: required("the API secret") }
+      ],
+      login: (v, host) => ({
+        loginUrl: `${host}/auth/v1/token`,
+        postBody: '`{"grant_type": "client_credentials", "client_id": "${username}", "client_secret": "${password}"}`',
+        username: v.clientId.trim(),
+        password: v.clientSecret,
+        tokenAttribute: "access_token",
+        contentType: "json"
+      })
+    }],
+    streams: [
+      exabeamSearch("events", "logs", "Events (Search API)", "/search/v2/events", "approxLogTime", "POST /search/v2/events: at most 3,000 events per call.", 'm_collector_type:"Webhook" AND activity_type:"authentication"'),
+      exabeamSearch("alerts", "alerts", "Alerts (Threat Center)", "/threat-center/v1/search/alerts", "alertCreationTimestamp", "POST /threat-center/v1/search/alerts: at most 3,000 per call.", 'priority:"HIGH"'),
+      exabeamSearch("cases", "incidents", "Cases (Threat Center)", "/threat-center/v1/search/cases", "caseCreationTimestamp", "POST /threat-center/v1/search/cases: at most 3,000 per call.", 'stage:"OPEN"')
+    ]
+  }]
+};
+var DD_SITES = ["datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "ddog-gov.com"].map((s) => ({ id: s, label: s }));
+var ddSearch = (id, signal, label, path, limit, wrapData, timeField, example) => {
+  const inner = `filter: {query: \`\${query}\`, from: \`\${startTime}\`, to: \`\${endTime}\`}, page: {limit: ${limit}}, sort: "timestamp"`;
+  return {
+    id,
+    signal,
+    label,
+    method: "POST_BODY",
+    path,
+    body: wrapData ? `JSON.stringify({data: {type: "search_request", attributes: {${inner}}}})` : `JSON.stringify({${inner}})`,
+    dataField: "data",
+    time: "ms",
+    limit,
+    query: { label: "Datadog search query", placeholder: example, help: "Datadog search syntax, as in the Explorer. * for everything.", default: "*", encode: "template" },
+    transform: ` | ${timeStage(timeField, "iso")} | ${away([])}`,
+    note: `POST ${path}: at most ${limit.toLocaleString("en-US")} per call.`
+  };
+};
+var DATADOG = {
+  id: "datadog",
+  name: "Datadog",
+  docs: "https://docs.datadoghq.com/api/latest/",
+  description: "Copy logs, spans, metrics, events and audit logs out of Datadog through its API, chunk by chunk, sized under each API's limit per call.",
+  backends: [{
+    id: "api",
+    label: "Datadog",
+    host: { key: "host", label: "Site", options: DD_SITES, default: "datadoghq.com", help: "The site in your Datadog URL (app.datadoghq.eu is datadoghq.eu).", normalize: (v) => v ? { host: `https://api.${v}` } : { error: "Choose your Datadog site." } },
+    auth: [{
+      id: "keys",
+      label: "API key and application key",
+      fields: [
+        { key: "apiKey", label: "API key", secret: true, help: "Organization Settings \u203A API Keys.", check: required("the API key") },
+        { key: "appKey", label: "Application key", secret: true, help: "Organization Settings \u203A Application Keys. Its scopes must read what you copy (logs_read_data, apm_read\u2026).", check: required("the application key") }
+      ],
+      headers: (v) => [{ name: "DD-API-KEY", value: v.apiKey.trim() }, { name: "DD-APPLICATION-KEY", value: v.appKey.trim() }]
+    }],
+    streams: [
+      ddSearch("logs", "logs", "Logs", "/api/v2/logs/events/search", 5e3, false, "attributes.timestamp", "service:web status:error"),
+      ddSearch("spans", "spans", "Spans (APM)", "/api/v2/spans/events/search", 1e3, true, "attributes.start_timestamp", "service:checkout env:prod"),
+      {
+        id: "metrics",
+        signal: "metrics",
+        label: "Metrics (timeseries points)",
+        method: "GET",
+        path: "/api/v1/query?from=${startTime}&to=${endTime}&query=${query}",
+        dataField: "series",
+        time: "epoch",
+        query: { label: "Metrics query", placeholder: "avg:system.cpu.user{*} by {host}", help: "A Datadog metrics query. Each point becomes an event with its value and the series' tags.", encode: "url" },
+        transform: ` | mv-expand p=pointlist | extend _vt=todouble(p[0]) / 1000.0, value=todouble(p[1]) | where isnull(_vt) or _vt < todouble(latestTime()) | extend _time=iff(_vt > 0, _vt, _time) | ${away(["pointlist", "p"])}`,
+        note: "GET /api/v1/query: the points at the rollup Datadog picks for the window (smaller chunks give finer points)."
+      },
+      ddSearch("events", "events", "Events", "/api/v2/events/search", 1e3, false, "attributes.timestamp", "source:alert"),
+      ddSearch("audit", "audit", "Audit Trail", "/api/v2/audit/events/search", 1e3, false, "attributes.timestamp", "@evt.name:Request")
+    ]
+  }]
+};
+var esStream = (indexDefault) => ({
+  id: "search",
+  signal: "logs",
+  label: "Documents in an index (logs, traces, metrics)",
+  method: "POST_BODY",
+  path: "/${esIndex}/_search",
+  body: 'JSON.stringify({size: 10000, track_total_hits: false, query: {bool: {filter: [{query_string: {query: `${query}`}}, {range: {[`${esTimeField}`]: {gte: `${startTime}`, lt: `${endTime}`, format: "epoch_millis"}}}]}}, sort: [{[`${esTimeField}`]: "asc"}]})',
+  dataField: "hits.hits",
+  time: "epoch_ms",
+  limit: 1e4,
+  query: { label: "Query string", placeholder: "service.name:checkout AND log.level:error", help: "Lucene query string syntax. * for everything in the index.", default: "*", encode: "template" },
+  params: [
+    { key: "esIndex", label: "Index or pattern", default: indexDefault, help: "logs-* for logs, traces-apm* for APM traces and spans, metrics-* for metrics, or any index or alias.", check: (v) => /^[^\s/\\?#"<>|,]+$/.test(v.trim()) ? void 0 : "An index name or pattern, without spaces.", encode: "url" },
+    { key: "esTimeField", label: "Time field", default: "@timestamp", help: "The date field each document is filed under.", check: required("the time field"), encode: "template" }
+  ],
+  transform: ` | ${timeStage("['sort'][0]", "ms")} | ${away(["esIndex", "esTimeField", "sort", "_score"])}`,
+  note: "POST /<index>/_search: at most 10,000 hits per call (index.max_result_window). Each document is kept under _source."
+});
+var ELASTIC = {
+  id: "elastic",
+  name: "Elastic",
+  docs: "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search",
+  description: "Copy Elasticsearch or Elastic Cloud indexes (logs, APM traces and spans, metrics) chunk by chunk through the _search API, at most 10,000 documents per call.",
+  backends: [{
+    id: "es",
+    label: "Elasticsearch",
+    host: { key: "host", label: "Elasticsearch endpoint", placeholder: "my-deployment.es.us-east-1.aws.elastic.cloud", help: "Elastic Cloud: Manage deployment \u203A Copy endpoint. Self-managed: https://host:9200.", normalize: (v) => normalizeUrl(v, { example: "es.example.com:9200" }) },
+    auth: [
+      { id: "apikey", label: "API key", fields: [{ key: "apiKey", label: "API key (encoded)", secret: true, help: "Kibana \u203A Stack Management \u203A API keys \u203A Create (the Encoded value). It needs read on the indexes.", check: required("the API key") }], headers: (v) => [{ name: "Authorization", value: `ApiKey ${v.apiKey.trim()}` }] },
+      basic(),
+      bearer("Bearer token", "An OAuth or service token.")
+    ],
+    streams: [esStream("logs-*")]
+  }]
+};
+var OPENSEARCH = {
+  id: "opensearch",
+  name: "OpenSearch",
+  generic: true,
+  docs: "https://docs.opensearch.org/latest/api-reference/search-apis/search/",
+  description: "OpenSearch or Amazon OpenSearch Service indexes through _search.",
+  backends: [{ ...ELASTIC.backends[0], id: "os", label: "OpenSearch", host: { ...ELASTIC.backends[0].host, label: "OpenSearch endpoint", placeholder: "search-logs.us-east-1.es.amazonaws.com", help: "The domain endpoint. Fine-grained access control with a user and password (SigV4-only domains can't be reached this way)." }, auth: [basic(), bearer("Bearer token", "A token your domain accepts.")], streams: [esStream("logs-*")] }]
+};
+var grafanaAuth = (what) => [
+  basic("User (instance ID)", "Access policy token", `Grafana Cloud: the ${what} instance ID and a token with ${what === "Loki" ? "logs" : what === "Tempo" ? "traces" : "metrics"}:read.`),
+  bearer("Bearer token", "Self-hosted behind an auth proxy, or a service account token."),
+  NONE
+];
+var tenantNote = "Multi-tenant Loki, Mimir or Tempo: put the tenant in the address as ?tenant=\u2026 is not supported; use a proxy or a single-tenant endpoint.";
+var GRAFANA = {
+  id: "grafana",
+  name: "Grafana",
+  docs: "https://grafana.com/docs/loki/latest/reference/loki-http-api/",
+  description: "Copy Loki logs, Prometheus or Mimir metrics and Tempo traces (Grafana Cloud or self-hosted) chunk by chunk through their HTTP APIs.",
+  backends: [
+    {
+      id: "loki",
+      label: "Loki (logs)",
+      host: { key: "host", label: "Loki URL", placeholder: "logs-prod-006.grafana.net", help: `Grafana Cloud: My Account \u203A Loki \u203A Details (URL). ${tenantNote}`, normalize: (v) => normalizeUrl(v, { example: "logs-prod-006.grafana.net", keepPath: true }) },
+      auth: grafanaAuth("Loki"),
+      streams: [{
+        id: "logs",
+        signal: "logs",
+        label: "Log lines",
+        method: "POST_BODY",
+        path: "/loki/api/v1/query_range",
+        form: true,
+        body: "`query=${query}&start=${startTime}&end=${endTime}&limit=5000&direction=forward`",
+        dataField: "data.result",
+        time: "ms",
+        limit: 5e3,
+        query: { label: "LogQL", placeholder: '{service_name="checkout"} |= "error"', help: "A LogQL log query (a stream selector, then filters). Each line becomes an event with _raw and its labels.", encode: "form" },
+        transform: ` | mv-expand v=values | extend _raw=tostring(v[1]), labels=stream | extend _vt=todouble(tostring(v[0])) / 1000000000.0 | where isnull(_vt) or _vt < todouble(latestTime()) | extend _time=iff(_vt > 0, _vt, _time) | ${away(["values", "v", "stream"])}`,
+        note: "POST /loki/api/v1/query_range: at most 5,000 lines per call (max_entries_limit_per_query)."
+      }]
+    },
+    {
+      id: "prometheus",
+      label: "Prometheus or Mimir (metrics)",
+      host: { key: "host", label: "Prometheus URL", placeholder: "prometheus-prod-13-prod-us-east-0.grafana.net/api/prom", help: "Grafana Cloud: My Account \u203A Prometheus \u203A Details (URL, with /api/prom). Self-hosted: https://prometheus.example.com.", normalize: (v) => normalizeUrl(v, { example: "prometheus.example.com", keepPath: true }) },
+      auth: grafanaAuth("Prometheus"),
+      streams: [{
+        id: "metrics",
+        signal: "metrics",
+        label: "Metric samples",
+        method: "POST_BODY",
+        path: "/api/v1/query_range",
+        form: true,
+        body: "`query=${query}&start=${startTime}&end=${endTime}&step=${promStep}`",
+        dataField: "data.result",
+        time: "epoch",
+        query: { label: "PromQL", placeholder: 'rate(http_requests_total{job="api"}[5m])', help: "Each sample becomes an event with value and the series' labels under metric.", encode: "form" },
+        params: [{ key: "promStep", label: "Step", default: "60s", help: "Seconds between samples (60s, 5m). At most 11,000 samples per series per call, so keep chunks under step \xD7 11,000.", check: (v) => /^\d+(\.\d+)?[smhd]?$/.test(v.trim()) ? void 0 : "A duration like 60s or 5m.", encode: "form" }],
+        transform: ` | mv-expand v=values | extend _vt=todouble(v[0]), value=todouble(tostring(v[1])) | where isnull(_vt) or _vt < todouble(latestTime()) | extend _time=iff(_vt > 0, _vt, _time) | ${away(["values", "v", "promStep"])}`,
+        note: "POST /api/v1/query_range. The end sample of each chunk is left to the next chunk, so none is copied twice."
+      }]
+    },
+    {
+      id: "tempo",
+      label: "Tempo (traces)",
+      host: { key: "host", label: "Tempo URL", placeholder: "tempo-prod-04-prod-us-east-0.grafana.net/tempo", help: "Grafana Cloud: My Account \u203A Tempo \u203A Details (URL). Self-hosted: https://tempo.example.com:3200.", normalize: (v) => normalizeUrl(v, { example: "tempo.example.com:3200", keepPath: true }) },
+      auth: grafanaAuth("Tempo"),
+      streams: [{
+        id: "traces",
+        signal: "traces",
+        label: "Traces found by TraceQL (with their matching spans)",
+        method: "GET",
+        path: "/api/search?q=${query}&start=${startTime}&end=${endTime}&limit=1000&spss=1000",
+        dataField: "traces",
+        time: "epoch",
+        limit: 1e3,
+        query: { label: "TraceQL", placeholder: '{ resource.service.name = "checkout" }', help: "Each trace becomes an event with its matching spans (spanSets). { } for every trace.", default: "{ }", encode: "url" },
+        transform: ` | ${timeStage("startTimeUnixNano", "ns")} | ${away([])}`,
+        note: "GET /api/search: at most 1,000 traces per call; spans are those TraceQL matched (up to 1,000 per trace)."
+      }]
+    }
+  ]
+};
+var dbWrap = (q) => {
+  const t = q.trim().replace(/;+\s*$/, "");
+  return /^\s*(select|with)\b/i.test(t) ? t : `SELECT * FROM ${t}`;
+};
+var DATABRICKS = {
+  id: "databricks",
+  name: "Databricks",
+  docs: "https://docs.databricks.com/api/workspace/statementexecution/executestatement",
+  description: "Copy a Databricks table or query (Delta, Unity Catalog) chunk by chunk through a SQL warehouse, each row as one JSON event.",
+  backends: [{
+    id: "sql",
+    label: "Databricks SQL",
+    host: { key: "host", label: "Workspace URL", placeholder: "dbc-a1b2c3d4-e5f6.cloud.databricks.com", help: "The address you open Databricks at.", normalize: (v) => normalizeUrl(v, { example: "dbc-a1b2c3d4-e5f6.cloud.databricks.com" }) },
+    auth: [bearer("Personal access token", "Settings \u203A Developer \u203A Access tokens. It must be able to use the warehouse and read the table.")],
+    streams: [{
+      id: "rows",
+      signal: "rows",
+      label: "Rows of a table or query",
+      method: "POST_BODY",
+      path: "/api/2.0/sql/statements/",
+      body: 'JSON.stringify({warehouse_id: `${dbWarehouse}`, statement: `SELECT to_json(struct(*)) AS _raw, CAST(unix_millis(CAST(${dbTimeColumn} AS TIMESTAMP)) AS STRING) AS _t FROM (${query}) WHERE ${dbTimeColumn} >= timestamp_millis(${startTime}) AND ${dbTimeColumn} < timestamp_millis(${endTime})`, wait_timeout: "50s", on_wait_timeout: "CANCEL", format: "JSON_ARRAY", disposition: "INLINE", row_limit: 20000})',
+      dataField: "",
+      time: "epoch_ms",
+      limit: 2e4,
+      query: { label: "Table or SELECT", placeholder: "main.security.firewall_logs", help: "A table (catalog.schema.table) or a SELECT. The app adds the time filter on the time column.", encode: "template", wrap: dbWrap },
+      params: [
+        { key: "dbWarehouse", label: "SQL warehouse ID", placeholder: "1234567890abcdef", help: "SQL Warehouses \u203A your warehouse \u203A Connection details (the last part of the HTTP path).", check: (v) => /^[A-Za-z0-9]+$/.test(v.trim()) ? void 0 : "The warehouse ID: letters and digits.", encode: "template" },
+        { key: "dbTimeColumn", label: "Time column", placeholder: "event_time", help: "The timestamp column each chunk filters on.", check: ident("The time column"), encode: "template" }
+      ],
+      transform: ` | mv-expand r=result.data_array | where isnotnull(r) | extend _raw=tostring(r[0]), _vt=todouble(tostring(r[1])) / 1000.0 | where isnull(_vt) or _vt < todouble(latestTime()) | extend _time=iff(_vt > 0, _vt, _time) | ${away(["r", "result", "manifest", "status", "statement_id", "dbWarehouse", "dbTimeColumn"])}`,
+      note: "POST /api/2.0/sql/statements: one statement per chunk, at most 20,000 rows (row_limit), and it must finish within 50 seconds or it is cancelled and returns nothing: keep chunks small and use Test query."
+    }]
+  }]
+};
+var xsiamFilter = (field) => `filters: [{field: "${field}", operator: "gte", value: Number(\`\${startTime}\`)}, {field: "${field}", operator: "lte", value: Number(\`\${endTime}\`)}]`;
+var xsiamList = (id, signal, label, path, field, dataField, timeField) => ({
+  id,
+  signal,
+  label,
+  method: "POST_BODY",
+  path,
+  body: `JSON.stringify({request_data: {${xsiamFilter(field)}, search_from: 0, search_to: 100, sort: {field: "${field}", keyword: "asc"}}})`,
+  dataField,
+  time: "epoch_ms",
+  limit: 100,
+  transform: ` | ${timeStage(timeField, "ms")} | ${away([])}`,
+  note: `POST ${path}: at most 100 per call, so busy chunks are split.`
+});
+var XSIAM_LIMIT = 1e3;
+var XSIAM = {
+  id: "xsiam",
+  name: "Cortex XSIAM",
+  docs: "https://cortex-panw.stoplight.io/docs/cortex-xsiam-1/",
+  description: "Copy Cortex XSIAM (or XDR) datasets with XQL, plus alerts, incidents and audit logs, chunk by chunk through the public API.",
+  backends: [{
+    id: "api",
+    label: "Cortex XSIAM",
+    host: { key: "host", label: "API URL", placeholder: "api-mytenant.xdr.us.paloaltonetworks.com", help: "Settings \u203A Configurations \u203A API Keys \u203A Copy API URL.", normalize: (v) => normalizeUrl(v, { example: "api-mytenant.xdr.us.paloaltonetworks.com" }) },
+    auth: [{
+      id: "standard",
+      label: "Standard API key",
+      fields: [
+        { key: "key", label: "API key", secret: true, help: "A Standard key (Advanced keys sign each call, which a Generic HTTP provider can't do).", check: required("the API key") },
+        { key: "keyId", label: "API key ID", help: "The ID column next to the key.", check: (v) => /^\d+$/.test(v.trim()) ? void 0 : "The key ID is a number." }
+      ],
+      headers: (v) => [{ name: "Authorization", value: v.key.trim() }, { name: "x-xdr-auth-id", value: v.keyId.trim() }]
+    }],
+    streams: [
+      {
+        id: "xql",
+        signal: "logs",
+        label: "XQL query (any dataset: xdr_data, firewall logs\u2026)",
+        method: "POST_BODY",
+        path: "/public_api/v1/xql/start_xql_query/",
+        async: "xsiam",
+        body: "JSON.stringify({request_data: {query: `${query}`, tenants: [], timeframe: {from: Number(`${startTime}`), to: Number(`${endTime}`)}}})",
+        dataField: "",
+        time: "epoch_ms",
+        limit: XSIAM_LIMIT,
+        query: { label: "XQL", placeholder: "dataset = xdr_data | filter event_type = ENUM.PROCESS", help: "An XQL query without a time filter. XSIAM returns at most 1,000 results per query this way, so chunks that find more are split.", encode: "template" },
+        transform: "",
+        note: "Starts an XQL query per chunk, waits for it (get_query_results), then reads its results: at most 1,000 per chunk."
+      },
+      xsiamList("alerts", "alerts", "Alerts", "/public_api/v1/alerts/get_alerts_multi_events/", "creation_time", "reply.alerts", "creation_time"),
+      xsiamList("incidents", "incidents", "Incidents", "/public_api/v1/incidents/get_incidents/", "creation_time", "reply.incidents", "creation_time"),
+      xsiamList("audit", "audit", "Management audit logs", "/public_api/v1/audits/management_logs/", "timestamp", "reply.data", "AUDIT_INSERT_TIME")
+    ],
+    extraEndpoints: (host) => [
+      { name: "xql_status", method: "POST_BODY", url: `${host}/public_api/v1/xql/get_query_results/`, body: 'JSON.stringify({request_data: {query_id: `${sid}`, pending_flag: true, limit: 1, format: "json"}})', dataField: "reply" },
+      { name: "xql_results", method: "POST_BODY", url: `${host}/public_api/v1/xql/get_query_results/`, body: `JSON.stringify({request_data: {query_id: \`\${sid}\`, pending_flag: false, limit: ${XSIAM_LIMIT}, format: "json"}})`, dataField: "reply.results.data" }
+    ]
+  }]
+};
+var NEWRELIC = {
+  id: "newrelic",
+  name: "New Relic",
+  generic: true,
+  docs: "https://docs.newrelic.com/docs/apis/nerdgraph/examples/nerdgraph-nrql-tutorial/",
+  description: "Logs, spans, metrics and events with NRQL through NerdGraph.",
+  backends: [{
+    id: "nerdgraph",
+    label: "New Relic NerdGraph",
+    host: { key: "host", label: "Region", options: [{ id: "https://api.newrelic.com", label: "US (api.newrelic.com)" }, { id: "https://api.eu.newrelic.com", label: "EU (api.eu.newrelic.com)" }], default: "https://api.newrelic.com", normalize: (v) => v ? { host: v } : { error: "Choose the region." } },
+    auth: [{ id: "key", label: "User key", fields: [{ key: "key", label: "User API key (NRAK-\u2026)", secret: true, help: "API keys \u203A Create a key \u203A User.", check: required("the user key") }], headers: (v) => [{ name: "API-Key", value: v.key.trim() }] }],
+    streams: [{
+      id: "nrql",
+      signal: "events",
+      label: "NRQL (Log, Span, Metric, Transaction\u2026)",
+      method: "POST_BODY",
+      path: "/graphql",
+      body: 'JSON.stringify({query: `{ actor { account(id: ${nrAccount}) { nrql(query: "${query} SINCE ${startTime} UNTIL ${endTime} LIMIT MAX", timeout: 120) { results } } } }`})',
+      dataField: "data.actor.account.nrql.results",
+      time: "epoch_ms",
+      limit: 5e3,
+      query: { label: "NRQL", placeholder: "SELECT * FROM Log WHERE service.name = 'checkout'", help: "Without SINCE, UNTIL or LIMIT: the app adds them per chunk. FROM Log, Span, Metric (raw), Transaction or any event type.", encode: "graphql" },
+      params: [{ key: "nrAccount", label: "Account ID", placeholder: "1234567", check: (v) => /^\d+$/.test(v.trim()) ? void 0 : "The account ID is a number.", encode: "template" }],
+      transform: ` | ${timeStage("timestamp", "ms")} | ${away(["nrAccount"])}`,
+      note: "POST /graphql (nrql): at most 5,000 results per call (LIMIT MAX)."
+    }]
+  }]
+};
+var SENTINEL = {
+  id: "sentinel",
+  name: "Microsoft Sentinel (Log Analytics)",
+  generic: true,
+  docs: "https://learn.microsoft.com/en-us/azure/azure-monitor/logs/api/overview",
+  description: "Any Log Analytics table (SecurityEvent, SigninLogs, CommonSecurityLog\u2026) with KQL through the query API.",
+  backends: [{
+    id: "la",
+    label: "Log Analytics",
+    host: { key: "host", label: "Cloud", options: [{ id: "https://api.loganalytics.io", label: "Azure public (api.loganalytics.io)" }, { id: "https://api.loganalytics.us", label: "Azure Government (api.loganalytics.us)" }], default: "https://api.loganalytics.io", normalize: (v) => v ? { host: v } : { error: "Choose the cloud." } },
+    auth: [{
+      id: "app",
+      label: "App registration (client credentials)",
+      fields: [
+        { key: "tenant", label: "Tenant ID", check: required("the tenant ID") },
+        { key: "clientId", label: "Client ID", check: required("the client ID") },
+        { key: "clientSecret", label: "Client secret", secret: true, help: "The app needs the Log Analytics Reader role on the workspace.", check: required("the client secret") }
+      ],
+      login: (v, host) => ({
+        loginUrl: `https://login.microsoftonline.${host.endsWith(".us") ? "us" : "com"}/${v.tenant.trim()}/oauth2/v2.0/token`,
+        postBody: `\`grant_type=client_credentials&client_id=\${username}&client_secret=\${password}&scope=${encodeURIComponent(`${host}/.default`)}\``,
+        username: v.clientId.trim(),
+        password: v.clientSecret,
+        tokenAttribute: "access_token",
+        contentType: "form"
+      })
+    }],
+    streams: [{
+      id: "query",
+      signal: "logs",
+      label: "A table or KQL query",
+      method: "POST_BODY",
+      path: "/v1/workspaces/${laWorkspace}/query",
+      body: "JSON.stringify({query: `${query} | extend _ss_t=TimeGenerated | project _raw=tostring(pack_all()), _ss_t`, timespan: `${startTime}/${endTime}`})",
+      dataField: "tables",
+      time: "iso",
+      limit: 5e5,
+      query: { label: "Table or KQL", placeholder: "SecurityEvent | where EventID == 4625", help: "A Log Analytics query without a time filter (the chunk's window is the timespan). Each row becomes one JSON event in _raw.", encode: "template" },
+      params: [{ key: "laWorkspace", label: "Workspace ID", placeholder: "00000000-0000-0000-0000-000000000000", check: (v) => /^[0-9a-f-]{36}$/i.test(v.trim()) ? void 0 : "The workspace ID is a GUID.", encode: "url" }],
+      transform: ` | mv-expand r=rows | where isnotnull(r) | extend _raw=tostring(r[0]) | ${timeStage("r[1]", "iso")} | ${away(["rows", "columns", "name", "r", "laWorkspace"])}`,
+      note: "POST /v1/workspaces/<id>/query: at most 500,000 rows and 64 MB per call; keep chunks small for busy tables."
+    }]
+  }]
+};
+var LOGSCALE = {
+  id: "logscale",
+  name: "CrowdStrike Falcon LogScale",
+  generic: true,
+  docs: "https://library.humio.com/logscale-api/api-search-query.html",
+  description: "A LogScale (Humio) repository with a query, synchronously.",
+  backends: [{
+    id: "api",
+    label: "Falcon LogScale",
+    host: { key: "host", label: "LogScale URL", placeholder: "cloud.us.humio.com", normalize: (v) => normalizeUrl(v, { example: "cloud.us.humio.com", keepPath: true }) },
+    auth: [bearer("API token", "A personal or repository API token that can search the repository.")],
+    streams: [{
+      id: "query",
+      signal: "logs",
+      label: "Events in a repository",
+      method: "POST_BODY",
+      path: "/api/v1/repositories/${lsRepo}/query",
+      accept: "application/json",
+      body: "JSON.stringify({queryString: `${query}`, start: Number(`${startTime}`), end: Number(`${endTime}`), isLive: false})",
+      dataField: "",
+      time: "epoch_ms",
+      query: { label: "LogScale query", placeholder: "#type=accesslog statuscode>=500", help: "A LogScale query without a time range. * for every event.", default: "*", encode: "template" },
+      params: [{ key: "lsRepo", label: "Repository", placeholder: "sandbox", check: required("the repository"), encode: "url" }],
+      transform: ` | ${timeStage("['@timestamp']", "ms")} | ${away(["lsRepo"])}`,
+      note: "POST /api/v1/repositories/<repo>/query: the whole window in one call."
+    }]
+  }]
+};
+var GRAYLOG = {
+  id: "graylog",
+  name: "Graylog",
+  generic: true,
+  docs: "https://go2docs.graylog.org/current/setting_up_graylog/rest_api.html",
+  description: "Messages with a Graylog search query (universal absolute search).",
+  backends: [{
+    id: "api",
+    label: "Graylog",
+    host: { key: "host", label: "Graylog URL", placeholder: "graylog.example.com", normalize: (v) => normalizeUrl(v, { example: "graylog.example.com", keepPath: true }) },
+    auth: [{ id: "token", label: "Access token", fields: [{ key: "token", label: "Access token", secret: true, help: "Your user \u203A Edit tokens.", check: required("the token") }], headers: (v) => [{ name: "Authorization", value: `Basic ${base64(`${v.token.trim()}:token`)}` }] }, basic()],
+    streams: [{
+      id: "messages",
+      signal: "logs",
+      label: "Messages",
+      method: "GET",
+      accept: "application/json",
+      path: "/api/search/universal/absolute?query=${query}&from=${startTime}&to=${endTime}&limit=10000&sort=timestamp%3Aasc",
+      dataField: "messages",
+      time: "ms",
+      limit: 1e4,
+      query: { label: "Search query", placeholder: "source:fw01 AND action:deny", help: "Graylog search syntax. * for everything.", default: "*", encode: "url" },
+      transform: ` | ${timeStage("message.timestamp", "iso")} | ${away(["index", "decoration_stats", "highlight_ranges"])}`,
+      note: "GET /api/search/universal/absolute: at most 10,000 messages per call."
+    }]
+  }]
+};
+var JAEGER = {
+  id: "jaeger",
+  name: "Jaeger",
+  generic: true,
+  docs: "https://www.jaegertracing.io/docs/latest/apis/",
+  description: "Traces of one service, each span as an event (query service HTTP API).",
+  backends: [{
+    id: "query",
+    label: "Jaeger query",
+    host: { key: "host", label: "Jaeger query URL", placeholder: "jaeger.example.com:16686", normalize: (v) => normalizeUrl(v, { example: "jaeger.example.com:16686", keepPath: true }) },
+    auth: [NONE, bearer("Bearer token", "When the query service sits behind a proxy that asks for one.")],
+    streams: [{
+      id: "spans",
+      signal: "spans",
+      label: "Spans of a service",
+      method: "GET",
+      path: "/api/traces?service=${query}&start=${startTime}&end=${endTime}&limit=1000",
+      dataField: "data",
+      time: "epoch_us",
+      query: { label: "Service", placeholder: "checkout", help: "The service whose traces to copy (one per run).", encode: "url" },
+      transform: ` | mv-expand span=spans | where isnotnull(span) | ${timeStage("span.startTime", "us")} | ${away(["spans"])}`,
+      note: "GET /api/traces: at most 1,000 traces per call (an internal API, stable in practice)."
+    }]
+  }]
+};
+var CUSTOM_ID = "custom";
+function customStream(c) {
+  const enc = /\$\{query\}/.test(c.url) || c.method === "GET" ? "url" : c.method === "POST_FORM" ? "form" : "json";
+  const usesQuery = /\$\{query\}/.test(`${c.url} ${c.body ?? ""}`);
+  const field = c.timeField?.trim();
+  const fieldRef2 = field ? field.split(".").map((p, i) => /^[A-Za-z_]\w*$/.test(p) ? i ? `.${p}` : p : `['${p.replace(/'/g, "")}']`).join("") : "";
+  return {
+    id: "events",
+    signal: "events",
+    label: "Custom endpoint",
+    method: c.method === "GET" ? "GET" : "POST_BODY",
+    path: "",
+    form: c.method === "POST_FORM",
+    ...c.method !== "GET" ? { body: c.method === "POST_FORM" ? `\`${(c.body ?? "").replace(/`/g, "\\`")}\`` : c.body ?? "" } : {},
+    dataField: c.dataField.trim(),
+    time: c.time,
+    ...c.limit ? { limit: c.limit } : {},
+    ...usesQuery ? { query: { label: "Query", placeholder: "level:error", help: "Fills ${query} in the endpoint or body.", encode: enc } } : {},
+    transform: field ? ` | ${timeStage(fieldRef2, c.timeUnit ?? "auto")} | ${away([])}` : ` | ${away([])}`,
+    note: "Your endpoint."
+  };
+}
+var CUSTOM = {
+  id: CUSTOM_ID,
+  name: "Another API (custom)",
+  generic: true,
+  docs: "https://docs.cribl.io/search/set-up-http-dataset/",
+  description: "Any HTTPS API that returns JSON for a time range: give its address, body and where the events are.",
+  backends: [{
+    id: "custom",
+    label: "Custom API",
+    host: { key: "host", label: "Base URL", placeholder: "api.example.com", help: "Scheme and host; the path is in the endpoint below.", normalize: (v) => normalizeUrl(v, { example: "api.example.com", keepPath: true }) },
+    auth: [
+      NONE,
+      bearer("Bearer token", "Sent as Authorization: Bearer <token>."),
+      basic(),
+      { id: "header", label: "An API key header", fields: [{ key: "headerName", label: "Header name", placeholder: "X-API-Key", check: (v) => /^[A-Za-z0-9-]+$/.test(v.trim()) ? void 0 : "A header name: letters, digits and dashes." }, { key: "headerValue", label: "Header value", secret: true, check: required("the header value") }], headers: (v) => [{ name: v.headerName.trim(), value: v.headerValue }] },
+      {
+        id: "oauth",
+        label: "OAuth client credentials",
+        fields: [{ key: "tokenUrl", label: "Token URL", placeholder: "https://auth.example.com/oauth/token", check: (v) => /^https:\/\/\S+\.\S+/.test(v.trim()) ? void 0 : "An https token URL." }, { key: "clientId", label: "Client ID", check: required("the client ID") }, { key: "clientSecret", label: "Client secret", secret: true, check: required("the client secret") }, { key: "scope", label: "Scope (optional)", optional: true }],
+        login: (v) => ({
+          loginUrl: v.tokenUrl.trim(),
+          postBody: `\`grant_type=client_credentials&client_id=\${username}&client_secret=\${password}${v.scope?.trim() ? `&scope=${encodeURIComponent(v.scope.trim())}` : ""}\``,
+          username: v.clientId.trim(),
+          password: v.clientSecret,
+          tokenAttribute: "access_token",
+          contentType: "form"
+        })
+      }
+    ],
+    streams: []
+  }]
+};
+var VENDORS = [EXABEAM, GRAFANA, ELASTIC, DATADOG, DATABRICKS, XSIAM, NEWRELIC, SENTINEL, LOGSCALE, OPENSEARCH, GRAYLOG, JAEGER, CUSTOM];
+var DEDICATED = VENDORS.filter((v) => !v.generic);
+var GENERIC = VENDORS.filter((v) => v.generic);
+var vendorById = (id) => VENDORS.find((v) => v.id === id);
+function resolve(cfg) {
+  const vendor = vendorById(cfg.vendor);
+  const backend = vendor?.backends.find((b) => b.id === cfg.backend) ?? vendor?.backends[0];
+  const stream = cfg.custom ? customStream(cfg.custom) : backend?.streams.find((s) => s.id === cfg.stream) ?? backend?.streams[0];
+  return { vendor, backend, stream };
+}
+var xsiamCleanup = () => ` | extend _time=iff(todouble(_time) > 100000000000, todouble(_time) / 1000.0, todouble(_time)) | project-away sid`;
+function vendorProblems(cfg) {
+  const { vendor, stream } = resolve(cfg);
+  if (!vendor || !stream)
+    return [`Migrate from another tool: unknown tool "${cfg.vendor}".`];
+  const who = `Migrate from ${vendor.name}`;
+  const out = [];
+  if (!cfg.provider)
+    out.push(`${who}: connect to ${vendor.name} first (step 1 of the panel).`);
+  if (stream.query && !stream.query.default && !cfg.query.trim())
+    out.push(`${who}: enter the ${stream.query.label}.`);
+  for (const p of stream.params ?? []) {
+    const v = (cfg.params?.[p.key] ?? p.default ?? "").trim();
+    const err = !v && !p.optional ? `enter the ${p.label.toLowerCase()}` : v && p.check ? p.check(v) : void 0;
+    if (err)
+      out.push(`${who}: ${err.replace(/\.$/, "")}.`);
+  }
+  if (cfg.custom) {
+    const c = cfg.custom;
+    if (!c.url.trim())
+      out.push(`${who}: enter the endpoint path.`);
+    if (!/\$\{startTime\}/.test(`${c.url} ${c.body ?? ""}`) || !/\$\{endTime\}/.test(`${c.url} ${c.body ?? ""}`))
+      out.push(`${who}: put \${startTime} and \${endTime} in the endpoint or body, so each chunk asks for its own window.`);
+  }
+  return out;
+}
+
 // shared/splunk.ts
 var SPLUNK_PARAMS = { spl: "query", start: "startTime", end: "endTime", sid: "sid", offset: "offset", count: "count" };
 var SPLUNK_PAGE_DEFAULT = 1e4;
@@ -49,7 +657,11 @@ var SPLUNK_PAGE_MAX = 5e4;
 var SPLUNK_INTERNAL_FIELDS = ["_bkt", "_cd", "_si", "_serial", "_indextime", "_sourcetype", "_subsecond", "_eventtype_color", "splunk_server", "splunk_server_group", "punct", "linecount", "timestartpos", "timeendpos", "date_hour", "date_mday", "date_minute", "date_month", "date_second", "date_wday", "date_year", "date_zone"];
 var SPLUNK_TIME_FIELD = "_splunk_time";
 var params = (s) => ({ ...SPLUNK_PARAMS, ...s.params });
+var jobTool = (s) => s?.api === "xsiam" ? "XSIAM" : "Splunk";
+var isXsiam = (s) => s?.api === "xsiam";
 function pageSize(s, rowCap) {
+  if (isXsiam(s))
+    return XSIAM_LIMIT;
   const p = Math.min(SPLUNK_PAGE_MAX, Math.max(1, Math.floor(s.pageSize ?? SPLUNK_PAGE_DEFAULT)));
   return rowCap && rowCap > 0 ? Math.min(p, rowCap) : p;
 }
@@ -76,6 +688,8 @@ function cleanupStage() {
   return ` | extend _time=coalesce(todouble(${SPLUNK_TIME_FIELD}), _time) | project-away ${[SPLUNK_TIME_FIELD, ...SPLUNK_INTERNAL_FIELDS].join(", ")}`;
 }
 function jobQuery(s) {
+  if (isXsiam(s))
+    return `${ds(s.dataset)} ${kqlArg("query", templateValue(s.spl.trim()))} startTime='{{earliest:epoch_ms}}' endTime='{{latest:epoch_ms}}'`;
   const p = params(s);
   return `${ds(s.dataset)} ${arg(p.spl, encodeSpl(splForSearch(s.spl)))} ${p.start}='{{earliest:epoch}}' ${p.end}='{{latest:epoch}}'`;
 }
@@ -83,6 +697,8 @@ function statusQuery(s, sid) {
   return `${ds(s.statusDataset ?? "")} ${arg(params(s).sid, sid)}`;
 }
 function pageQuery(s, sid, offset, size) {
+  if (isXsiam(s))
+    return `${ds(s.resultsDataset ?? "")} ${arg("sid", sid)}${xsiamCleanup()}`;
   const p = params(s);
   return `${ds(s.resultsDataset ?? "")} ${arg(p.sid, sid)} ${p.offset}='${offset}' ${p.count}='${size}'${cleanupStage()}`;
 }
@@ -114,7 +730,7 @@ function splunkCountQuery(s) {
 }
 function readSid(rows) {
   for (const r of rows) {
-    const v = r.sid ?? r.entry?.[0]?.name ?? r.name;
+    const v = r.sid ?? r.entry?.[0]?.name ?? r.name ?? r.reply;
     if (typeof v === "string" && v.trim())
       return v.trim();
   }
@@ -125,6 +741,13 @@ function readStatus(rows) {
     const entry = Array.isArray(r0.entry) ? r0.entry[0] : r0;
     const c = entry?.content ?? entry ?? {};
     const get = (k) => c[k] ?? r0[`content.${k}`] ?? r0[k];
+    const xs = String(get("status") ?? "").toUpperCase();
+    if (/^(PENDING|SUCCESS|PARTIAL_SUCCESS|FAIL|FAILED|CANCELED|CANCELLED)$/.test(xs)) {
+      const n3 = Number(get("number_of_results"));
+      const bad = /^(FAIL|FAILED|CANCELED|CANCELLED)$/.test(xs);
+      const err = get("error");
+      return { done: xs !== "PENDING", ...bad ? { failed: (typeof err === "string" ? err : err?.message) || `XSIAM reports the query ${xs.toLowerCase()}.` } : {}, ...Number.isFinite(n3) ? { resultCount: n3 } : {} };
+    }
     const state = String(get("dispatchState") ?? "").toUpperCase();
     const isDone = get("isDone");
     if (isDone === void 0 && !state)
@@ -138,6 +761,15 @@ function readStatus(rows) {
 var isTrue = (v) => v === true || v === 1 || v === "1" || String(v).toLowerCase() === "true";
 function splunkProblems(s, opts = {}) {
   const out = [];
+  if (isXsiam(s)) {
+    if (!s.spl.trim())
+      out.push("Migrate from Cortex XSIAM: enter the XQL query.");
+    if (/\b(timeframe|_time\s*(>|<|>=|<=)|config\s+timeframe)/i.test(s.spl))
+      out.push("Migrate from Cortex XSIAM: take the time filter out of the XQL. Each chunk passes its own window.");
+    if (!s.dataset || !s.resultsDataset)
+      out.push("Migrate from Cortex XSIAM: connect to XSIAM first (step 1 of the panel).");
+    return out;
+  }
   if (!s.spl.trim())
     out.push("Migrate from Splunk: choose what to copy (one or more indexes, or your own Splunk search).");
   if (/\b(earliest|latest)\s*=/i.test(s.spl))
@@ -2936,17 +3568,19 @@ async function splunkControlDone(run, c, deps) {
   const now = deps.now();
   const st = c.splunk;
   const s = run.config.splunk;
+  const tool = jobTool(s);
+  const xsiam = s.api === "xsiam";
   let rows = [];
   try {
     rows = (await deps.api.results(c.jobId, 5)).rows;
   } catch (e) {
-    failAttempt(run, c, now, `Could not read the Splunk ${st.phase === "job" ? "search job id" : "job status"}: ${errMessage(e)}`, true);
+    failAttempt(run, c, now, `Could not read the ${tool} ${st.phase === "job" ? xsiam ? "query id" : "search job id" : "job status"}: ${errMessage(e)}`, true);
     return;
   }
   const next = (phase, notBefore) => {
     st.phase = phase;
     c.status = "pending";
-    c.jobStatus = phase === "wait" ? "waiting for Splunk" : "reading pages";
+    c.jobStatus = phase === "wait" ? `waiting for ${tool}` : "reading pages";
     delete c.jobId;
     if (notBefore)
       c.notBefore = notBefore;
@@ -2956,26 +3590,26 @@ async function splunkControlDone(run, c, deps) {
   if (st.phase === "job") {
     const sid = readSid(rows);
     if (!sid) {
-      failAttempt(run, c, now, `Splunk didn't return a search job id (sid). Check that ${s.dataset} creates a job (POST /services/search/jobs with output_mode=json and no data field).`, true);
+      failAttempt(run, c, now, xsiam ? `XSIAM didn't return a query id. Check the XQL, the API key and its ID (${JSON.stringify(rows[0] ?? {}).slice(0, 300)}).` : `Splunk didn't return a search job id (sid). Check that ${s.dataset} creates a job (POST /services/search/jobs with output_mode=json and no data field).`, true);
       return;
     }
     Object.assign(st, { sid, offset: 0, pages: 0, total: {}, jobs: [], since: now });
-    log(run, now, "info", `Splunk search job ${sid} started.`, c.id);
+    log(run, now, "info", `${tool} ${xsiam ? "XQL query" : "search job"} ${sid} started.`, c.id);
     next(s.statusDataset ? "wait" : "page");
     return;
   }
   const status = readStatus(rows);
   if (!status) {
-    failAttempt(run, c, now, `Could not read the Splunk job's status from ${s.statusDataset}. It should return the job's entry (isDone, resultCount): GET /services/search/v2/jobs/\${sid}?output_mode=json with data field entry.`, true);
+    failAttempt(run, c, now, xsiam ? `Could not read the XSIAM query's status from ${s.statusDataset} (get_query_results should return reply.status).` : `Could not read the Splunk job's status from ${s.statusDataset}. It should return the job's entry (isDone, resultCount): GET /services/search/v2/jobs/\${sid}?output_mode=json with data field entry.`, true);
     return;
   }
   if (status.failed) {
-    failAttempt(run, c, now, `Splunk: ${status.failed}`, true);
+    failAttempt(run, c, now, `${tool}: ${status.failed}`, true);
     return;
   }
   if (!status.done) {
     if (now - (st.since ?? now) > run.config.jobTimeoutMinutes * 6e4) {
-      failAttempt(run, c, now, `Splunk's search job ${st.sid} didn't finish within ${run.config.jobTimeoutMinutes} minutes.`, true);
+      failAttempt(run, c, now, `${tool}'s ${xsiam ? "query" : "search job"} ${st.sid} didn't finish within ${run.config.jobTimeoutMinutes} minutes.`, true);
       return;
     }
     next("wait", now + SPLUNK_WAIT_MS);
@@ -2983,7 +3617,12 @@ async function splunkControlDone(run, c, deps) {
   }
   if (status.resultCount !== void 0)
     st.expected = status.resultCount;
-  log(run, now, "info", `Splunk finished the search${st.expected !== void 0 ? `: ${st.expected.toLocaleString()} events` : ""}; reading them ${runPageSize(run.config).toLocaleString()} at a time.`, c.id);
+  if (xsiam && st.expected !== void 0 && st.expected > runPageSize(run.config)) {
+    c.eventCount = st.expected;
+    if (trySplit(run, c, now, "source"))
+      return;
+  }
+  log(run, now, "info", `${tool} finished the ${xsiam ? "query" : "search"}${st.expected !== void 0 ? `: ${st.expected.toLocaleString()} events` : ""}; reading them ${xsiam ? "in one call" : `${runPageSize(run.config).toLocaleString()} at a time`}.`, c.id);
   next("page");
 }
 var SPLUNK_WAIT_MS = 1e4;
@@ -3010,10 +3649,13 @@ function splunkPageDone(run, c, now) {
     if (c[k] === void 0)
       delete c[k];
   let more;
-  if (st.expected !== void 0)
+  const tool = jobTool(run.config.splunk);
+  if (run.config.splunk?.api === "xsiam")
+    more = false;
+  else if (st.expected !== void 0)
     more = offset + size < st.expected;
   else if (got === void 0) {
-    failAttempt(run, c, now, "Could not tell how many events the Splunk page had, so the next page is unknown.", retrySafe(run));
+    failAttempt(run, c, now, `Could not tell how many events the ${tool} page had, so the next page is unknown.`, retrySafe(run));
     return true;
   } else
     more = got >= size;
@@ -3023,7 +3665,7 @@ function splunkPageDone(run, c, now) {
     c.jobStatus = "reading pages";
     delete c.jobId;
     if (st.pages % 10 === 0)
-      log(run, now, "info", `Read ${st.pages} pages from Splunk (${st.offset.toLocaleString()} events so far).`, c.id);
+      log(run, now, "info", `Read ${st.pages} pages from ${tool} (${st.offset.toLocaleString()} events so far).`, c.id);
     return true;
   }
   const delivered = d === "lake" ? t.written : d === "direct" ? t.sent : t.events;
@@ -3031,10 +3673,10 @@ function splunkPageDone(run, c, now) {
     c.check = { ...c.check, source: st.expected };
     if (delivered !== void 0 && delivered < st.expected) {
       c.maybeTruncated = true;
-      log(run, now, "warn", `Splunk found ${st.expected.toLocaleString()} events; ${delivered.toLocaleString()} came through its ${st.pages} pages.`, c.id);
+      log(run, now, "warn", `${tool} found ${st.expected.toLocaleString()} events; ${delivered.toLocaleString()} came through its ${st.pages} ${st.pages === 1 ? "page" : "pages"}.`, c.id);
     }
   }
-  log(run, now, "info", `Read all ${st.pages} ${st.pages === 1 ? "page" : "pages"} of Splunk job ${st.sid}${delivered !== void 0 ? ` (${delivered.toLocaleString()} events)` : ""}.`, c.id);
+  log(run, now, "info", `Read all ${st.pages} ${st.pages === 1 ? "page" : "pages"} of ${tool} job ${st.sid}${delivered !== void 0 ? ` (${delivered.toLocaleString()} events)` : ""}.`, c.id);
   return false;
 }
 function trySplit(run, c, now, why = "rows") {
@@ -4079,7 +4721,9 @@ function validateSetup(config, settings) {
   const errors = { push: (...m) => void out.push(...m.map((message) => ({ step, message }))) };
   if (!config.name.trim())
     errors.push("Give the run a name.");
-  if (!(config.splunk && !config.query.trim())) {
+  if (config.vendor)
+    errors.push(...vendorProblems(config.vendor).filter((m) => !(config.splunk && /XQL|connect/.test(m))));
+  if (!(config.splunk && !config.query.trim()) && !(config.vendor && !config.vendor.provider)) {
     for (const i of checkQuery(config.query, config.delivery))
       if (i.level === "error")
         errors.push(i.message);
@@ -4088,7 +4732,7 @@ function validateSetup(config, settings) {
   if (config.splunk) {
     errors.push(...splunkProblems(config.splunk, { verifyCounts: config.verifyCounts }));
     if (config.splunk.mode === "paged" && config.lateRecountMinutes)
-      errors.push("Migrate from Splunk: Recount for late data works with oneshot runs only (a job + pages run counts with each chunk's Splunk job).");
+      errors.push(config.splunk.api === "xsiam" ? "Migrate from Cortex XSIAM: Recount for late data doesn't work with XQL runs (each chunk is checked against its own query's count)." : `Migrate from ${jobTool(config.splunk)}: Recount for late data works with oneshot runs only (a job + pages run counts with each chunk's Splunk job).`);
   }
   step = 1;
   if (!(config.latest > config.earliest))
@@ -4438,15 +5082,27 @@ function needsEngine(run) {
   return run.status === "waiting_to_send" && !!run.cache?.sendRequested;
 }
 var FINISHED3 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
-var RunStore = class {
+var _RunStore = class {
   constructor(kv) {
     this.kv = kv;
   }
-  async settings() {
-    return { ...DEFAULT_SETTINGS, ...await this.kv.get("settings") };
+  settings() {
+    const now = Date.now();
+    if (this.settingsRead && now - this.settingsRead.at < _RunStore.SETTINGS_TTL_MS)
+      return this.settingsRead.value.then((s) => ({ ...s }));
+    const value = this.kv.get("settings").then((v) => ({ ...DEFAULT_SETTINGS, ...v }));
+    const read = { at: now, value };
+    this.settingsRead = read;
+    value.catch(() => {
+      if (this.settingsRead === read)
+        this.settingsRead = void 0;
+    });
+    return value.then((s) => ({ ...s }));
   }
-  saveSettings(s) {
-    return this.kv.put("settings", s);
+  async saveSettings(s) {
+    this.settingsRead = void 0;
+    await this.kv.put("settings", s);
+    this.settingsRead = void 0;
   }
   /** One user's own preferences (for example, whether the tour has been dismissed). */
   async userPrefs(user) {
@@ -4651,6 +5307,8 @@ var RunStore = class {
       await this.kv.delete(key);
   }
 };
+var RunStore = _RunStore;
+RunStore.SETTINGS_TTL_MS = 5e3;
 
 // shared/datasets.ts
 function lakeNameConflict(id, existing) {
