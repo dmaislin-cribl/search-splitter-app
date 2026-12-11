@@ -4564,6 +4564,7 @@ function summarize(run) {
     query: run.config.query.slice(0, 2e3),
     finishedAt: run.finishedAt,
     alertOn: run.config.alert ? alertEvents(run.config.alert) : void 0,
+    alertTargets: run.config.alert?.notify?.length ? run.config.alert.notify.map((t2) => t2.id) : void 0,
     after: run.after,
     part: run.part,
     concurrency: run.throttle?.limit ?? run.config.concurrency,
@@ -4592,6 +4593,8 @@ function needsEngine(run) {
   if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED2.has(run.status))
     return true;
   if ((run.arrivalCheck?.state === "pending" || run.arrivalCheck?.state === "running") && FINISHED2.has(run.status))
+    return true;
+  if (run.alertResend && FINISHED2.has(run.status))
     return true;
   if ((run.alerted?.confirm?.state === "pending" || run.alerted?.confirm?.state === "running") && FINISHED2.has(run.status))
     return true;
@@ -5338,6 +5341,13 @@ async function applyCommand(input, cmd, deps2) {
         reactivateRouting(run);
       const failedBatches = run.cache.deliveries?.filter((b) => b.status === "failed").length ?? 0;
       log(run, now, "info", run.config.lake.destinations?.length ? failedBatches ? `Delivery of ${failedBatches} failed ${failedBatches === 1 ? "batch" : "batches"} requested again by ${cmd.by ?? "user"}.` : `Delivery requested by ${cmd.by ?? "user"}.` : `Send to Stream requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
+    case "resendAlert": {
+      if (!TERMINAL.has(run.status) || !run.config.alert?.notify?.length || run.alertResend)
+        break;
+      run.alertResend = { at: now, ...cmd.by ? { by: cmd.by } : {} };
+      log(run, now, "info", `${cmd.by ?? "Someone"} asked to send the alert again, to ${run.config.alert.notify.map((t2) => t2.id).join(", ")}.`);
       break;
     }
     case "cleanupStream": {
@@ -6328,6 +6338,19 @@ var APP_ID = "search-splitter";
 var INTERNAL_LOGS_DATASET = "cribl_internal_logs";
 var LOG_AREAS = ["run", "search", "notification", "backend"];
 var MAX_LOG_ROWS = 1e3;
+var KNOWN_CRIBL_NOTES = [
+  {
+    // Cribl's notification service, building an email notification's pipeline (its func:clone step).
+    match: (m, ch) => /Parsing of value expression failed\. Interpreting as a string literal/.test(m) && (ch === "func:clone" || ch === ""),
+    note: `Cribl's own note, harmless. Cribl logs it every time it builds an email notification: one of its internal settings isn't an expression, so Cribl uses it as plain text, which is what it should be. The notification is still sent; look for "Cribl sent the alert notification" just after it.`
+  },
+  {
+    // Cribl's notification service starting (cleanupServer): it clears each notification's pipeline
+    // before setting it up again, and after a restart there is none yet ("unknown pipeline id=...").
+    match: (m, ch) => m === "Error deleting notification" && (ch === "conf:notifications" || ch === ""),
+    note: `Cribl's own note, harmless. When Cribl's notification service starts, it clears each saved notification before setting it up again; right after a restart there is nothing to clear yet ("unknown pipeline id"), so it logs this, then sets every notification up again ("finished creating notification"). Old alert searches the app couldn't delete add one line each: Cleanup > Alert searches lists them, with Delete.`
+  }
+];
 function appLogsQuery(f = {}) {
   const app = kqlString(APP_ID);
   const run = f.runId ? ` and _raw contains ${kqlString(f.runId)}` : "";
@@ -6378,6 +6401,9 @@ function parseLogRow(r) {
       return { at, area, level, message: `Cribl sent the test alert notification ${target}`, detail: message };
     return { at, area, level, message: `Cribl sent the alert notification ${target}`, runId: id, detail: message };
   }
+  const known = KNOWN_CRIBL_NOTES.find((k) => k.match(message, str(r.channel)));
+  if (known)
+    return { at, area, level: "info", message: `${message} (Cribl's note, harmless)`, detail: str(r.channel) || void 0, note: known.note };
   return { at, area, level, message: message || str(r.channel), runId: runIdIn(message), detail: str(r.channel) || void 0 };
 }
 function runLogRows(runs, f = {}) {

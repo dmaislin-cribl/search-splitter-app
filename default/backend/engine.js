@@ -4574,6 +4574,34 @@ async function checkAlertTargets(run, deps) {
     }).catch(() => void 0);
   }
 }
+async function resendAlert(run, deps) {
+  const req = run.alertResend;
+  if (!req)
+    return;
+  delete run.alertResend;
+  const now = deps.now();
+  const notify = run.config.alert?.notify ?? [];
+  if (!notify.length)
+    return;
+  const n3 = (run.alertResends ?? 0) + 1;
+  try {
+    const r = await queueAlert(deps.api, run, notify, now, void 0, deps.markAlertSearches);
+    run.alertResends = n3;
+    run.alerted = {
+      ...run.alerted,
+      at: now,
+      notified: r.ready.map((t) => t.id),
+      ...r.problems.length ? { error: r.problems.join("; ") } : { error: void 0 },
+      ...r.ready.length && r.alert && r.fireAt ? { confirm: newConfirm(r.alert, r.fireAt, r.ready) } : { confirm: void 0 }
+    };
+    if (r.ready.length)
+      log(run, now, "info", `Alert sent again${req.by ? ` for ${req.by}` : ""}: queued for ${r.ready.map(describeTarget).join(", ")}. Cribl runs the alert search ${r.savedId} at ${new Date(r.fireAt).toISOString().slice(11, 16)} UTC (${ALERT_DELAY_TEXT}).`);
+    if (r.problems.length)
+      log(run, now, "warn", `Could not send the alert again to ${r.problems.join("; ")}.`);
+  } catch (e) {
+    log(run, now, "warn", `Could not send the alert again: ${errMessage(e)}${notifyHint(e)}.`);
+  }
+}
 
 // shared/countCheck.ts
 function sourceCountQuery(query) {
@@ -5423,6 +5451,7 @@ function summarize(run) {
     query: run.config.query.slice(0, 2e3),
     finishedAt: run.finishedAt,
     alertOn: run.config.alert ? alertEvents(run.config.alert) : void 0,
+    alertTargets: run.config.alert?.notify?.length ? run.config.alert.notify.map((t) => t.id) : void 0,
     after: run.after,
     part: run.part,
     concurrency: run.throttle?.limit ?? run.config.concurrency,
@@ -5451,6 +5480,8 @@ function needsEngine(run) {
   if (run.streamSetup?.some((s) => s.cleanupUncommitted && s.cleanup === "completed" && s.cleanupWatchUntil !== void 0) && FINISHED3.has(run.status))
     return true;
   if ((run.arrivalCheck?.state === "pending" || run.arrivalCheck?.state === "running") && FINISHED3.has(run.status))
+    return true;
+  if (run.alertResend && FINISHED3.has(run.status))
     return true;
   if ((run.alerted?.confirm?.state === "pending" || run.alerted?.confirm?.state === "running") && FINISHED3.has(run.status))
     return true;
@@ -6720,7 +6751,8 @@ async function stepRun(input, deps) {
   const arrival = TERMINAL.has(input.status) && arrivalDue(input, deps.now());
   const restoreChore = restoreChoreDue(input, deps.now());
   const confirmDue = TERMINAL.has(input.status) && alertConfirmDue(input, deps.now());
-  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore && !confirmDue)
+  const resendDue = TERMINAL.has(input.status) && !!input.alertResend;
+  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore && !confirmDue && !resendDue)
     return { run: input, changed: false };
   const run = clone(input);
   const before = JSON.stringify(run);
@@ -6815,6 +6847,8 @@ async function stepRun(input, deps) {
     }
     if (TERMINAL.has(run.status) && finishAlertDue(run))
       await raiseAlert(run, deps);
+    if (TERMINAL.has(run.status) && run.alertResend && finishAlertDue(run) === false)
+      await resendAlert(run, deps);
     if (TERMINAL.has(run.status) && alertConfirmDue(run, deps.now()))
       await checkAlertSent(run, deps);
     if (restoreChoreDue(run, deps.now()))
@@ -7864,6 +7898,13 @@ async function applyCommand(input, cmd, deps) {
         reactivateRouting(run);
       const failedBatches = run.cache.deliveries?.filter((b) => b.status === "failed").length ?? 0;
       log(run, now, "info", run.config.lake.destinations?.length ? failedBatches ? `Delivery of ${failedBatches} failed ${failedBatches === 1 ? "batch" : "batches"} requested again by ${cmd.by ?? "user"}.` : `Delivery requested by ${cmd.by ?? "user"}.` : `Send to Stream requested by ${cmd.by ?? "user"}.`);
+      break;
+    }
+    case "resendAlert": {
+      if (!TERMINAL.has(run.status) || !run.config.alert?.notify?.length || run.alertResend)
+        break;
+      run.alertResend = { at: now, ...cmd.by ? { by: cmd.by } : {} };
+      log(run, now, "info", `${cmd.by ?? "Someone"} asked to send the alert again, to ${run.config.alert.notify.map((t) => t.id).join(", ")}.`);
       break;
     }
     case "cleanupStream": {
