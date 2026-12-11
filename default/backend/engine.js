@@ -1844,6 +1844,11 @@ var CriblApi = class {
   /** A job's metadata: query, time range, status, timestamps. Fields vary by Cribl version. */
   async getJob(id) {
     const res = await this.call(this.job(id));
+    if (res.status === 500) {
+      const st = await this.call(this.job(id, "/status")).catch(() => void 0);
+      if (st?.status === 404)
+        throw new ApiError(404, `Search job ${id} was not found. Cribl Search keeps jobs for a limited time; it may have expired or been deleted.`);
+    }
     if (!res.ok)
       return toError(res);
     const item = (await res.json())?.items?.[0];
@@ -3267,6 +3272,59 @@ function describeTarget(t) {
   return `${kind} ${t.id}${t.type === "smtp" && t.to ? ` (to ${normalizeRecipients(t.to)})` : ""}`;
 }
 
+// shared/alertConfirm.ts
+var CONFIRM_AFTER_MS = 2 * 6e4;
+var CONFIRM_RETRY_MS = 2 * 6e4;
+var CONFIRM_GIVE_UP_MS = 12 * 6e4;
+var DISABLED_LOOKBACK_S = 24 * 3600;
+var DISABLED_TEXT = "its notifications will not be sent";
+function newConfirm(alert, fireAt, targets) {
+  return { state: "pending", alert, fireAt, targets: targets.map((t) => ({ id: t.id, ...t.type ? { type: t.type } : {}, channel: alertNotificationId(t, alert) })), checkAt: fireAt + CONFIRM_AFTER_MS };
+}
+function confirmQuery(alert) {
+  const saved = alertSavedSearchId(alert);
+  return `dataset="cribl_internal_logs" ("${saved}" or "${DISABLED_TEXT}") | where (source endswith "/notifications.log" and channel startswith "${saved}__") or message contains "${DISABLED_TEXT}" | summarize n=count(), at=max(_time) by channel, message`;
+}
+function confirmRange(c, nowMs) {
+  return [Math.floor(c.fireAt / 1e3) - DISABLED_LOOKBACK_S, Math.ceil(nowMs / 1e3) + 60];
+}
+function readConfirm(c, rows) {
+  const byChannel = new Map(c.targets.map((t) => [t.channel, t.id]));
+  const sent = [];
+  const disabled = /* @__PURE__ */ new Set();
+  for (const r of rows) {
+    const channel = String(r.channel ?? "");
+    const id = byChannel.get(channel);
+    if (id) {
+      const at = Number(r.at);
+      if (!sent.some((s) => s.id === id))
+        sent.push({ id, at: Number.isFinite(at) ? Math.round(at * 1e3) : c.fireAt });
+      continue;
+    }
+    const m = String(r.message ?? "").match(/target (\S+) is disabled/) ?? channel.match(/^output:(.+)$/);
+    if (m && String(r.message ?? "").includes(DISABLED_TEXT) && c.targets.some((t) => t.id === m[1]))
+      disabled.add(m[1]);
+  }
+  return { sent, disabled: [...disabled] };
+}
+function confirmText(c) {
+  const hhmm = (ms2) => new Date(ms2).toISOString().slice(11, 16);
+  const sent = c.sent ?? [];
+  const missing = c.targets.filter((t) => !sent.some((s) => s.id === t.id) && !(c.disabled ?? []).includes(t.id));
+  const parts = [];
+  if (sent.length) {
+    const email = c.targets.some((t) => sent.some((s) => s.id === t.id) && (t.type === "smtp" || t.id === "system_email"));
+    parts.push(`Cribl sent the alert notification to ${sent.map((s) => `${s.id} at ${hhmm(s.at)} UTC`).join(", ")}.${email ? " Cribl doesn't report email delivery: if it doesn't arrive, check spam and the recipients, and allow the criblcloud.email domain for system_email." : ""}`);
+  }
+  for (const id of c.disabled ?? []) {
+    parts.push(`Cribl reports that the ${id} target is turned off for this workspace, so its notifications are not sent (Send test email still says it worked). Pick another target, or ask Cribl Support to turn it on.`);
+  }
+  if (missing.length && c.state === "missing") {
+    parts.push(`Cribl hadn't sent the alert to ${missing.map((t) => t.id).join(", ")} ${Math.round(CONFIRM_GIVE_UP_MS / 6e4)} minutes after its send time. Logs shows the alert search; check that it ran, and that the target is set up in Cribl.`);
+  }
+  return parts.join(" ");
+}
+
 // shared/schema.ts
 var REF = String.raw`(?:\[\s*"(?:[^"\\]|\\.)*"\s*\]|[A-Za-z_][A-Za-z0-9_.]*)`;
 var DS_EQ = String.raw`dataset\s*==\s*("(?:[^"\\]|\\.)*")`;
@@ -4388,7 +4446,7 @@ async function queueAlert(api, run, targets, nowMs, override, mark) {
   const alert = alertId(run.id, nowMs);
   const savedId = alertSavedSearchId(alert);
   const fireAt = alertFireAt(nowMs);
-  const fail = (why) => ({ ready: [], problems: [why], savedId, fireAt });
+  const fail = (why) => ({ ready: [], problems: [why], alert, savedId, fireAt });
   await mark?.([savedId], nowMs).catch(() => void 0);
   await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
   const nowSec = Math.floor(nowMs / 1e3);
@@ -4413,7 +4471,7 @@ async function queueAlert(api, run, targets, nowMs, override, mark) {
       problems.push(`${describeTarget(t)}: ${errMessage(e)}${notifyHint(e)}`);
     }
   }
-  return { ready, problems, savedId, fireAt };
+  return { ready, problems, alert, savedId, fireAt };
 }
 async function notifyTargets(run, targets, deps, now) {
   let r;
@@ -4425,7 +4483,13 @@ async function notifyTargets(run, targets, deps, now) {
     return;
   }
   const { ready, problems } = r;
-  run.alerted = { at: now, notified: ready.map((t) => t.id), ...problems.length ? { error: problems.join("; ") } : {} };
+  run.alerted = {
+    at: now,
+    notified: ready.map((t) => t.id),
+    ...problems.length ? { error: problems.join("; ") } : {},
+    // A few minutes after the send time, Cribl's logs say whether it sent each notification (shared/alertConfirm.ts).
+    ...ready.length && r.alert && r.fireAt ? { confirm: newConfirm(r.alert, r.fireAt, ready) } : {}
+  };
   if (ready.length)
     log(run, now, "info", `Alert queued for ${ready.map(describeTarget).join(", ")}. Cribl runs the alert search ${r.savedId} at ${new Date(r.fireAt).toISOString().slice(11, 16)} UTC and notifies ${ready.length === 1 ? "it" : "them"} then (${ALERT_DELAY_TEXT}).`);
   if (problems.length)
@@ -4433,6 +4497,82 @@ async function notifyTargets(run, targets, deps, now) {
 }
 function notifyHint(e) {
   return e instanceof ApiError && e.status === 403 ? " (the app needs the saved-search and notification grants in config/policies.yml, and notification targets need a license that includes them)" : "";
+}
+function alertConfirmDue(run, now) {
+  const c = run.alerted?.confirm;
+  return !!c && (c.state === "pending" || c.state === "running") && (c.state === "running" || c.checkAt <= now);
+}
+async function checkAlertSent(run, deps) {
+  const c = run.alerted?.confirm;
+  if (!c)
+    return;
+  const now = deps.now();
+  if (deps.canSpend && !deps.canSpend(3))
+    return;
+  try {
+    if (!c.jobId) {
+      const [e, l] = confirmRange(c, now);
+      c.jobId = await deps.api.createJob(confirmQuery(c.alert), e, l);
+      c.state = "running";
+      return;
+    }
+    const st = (await deps.api.jobState(c.jobId)).status;
+    if (!isTerminalJobStatus(st))
+      return;
+    if (st !== "completed")
+      throw new Error((await deps.api.jobFailure(c.jobId).catch(() => void 0))?.reason ?? `the log search ${st}`);
+    const { rows } = await deps.api.results(c.jobId, 200);
+    const found = readConfirm(c, rows);
+    c.sent = found.sent;
+    c.disabled = found.disabled.length ? found.disabled : void 0;
+    delete c.jobId;
+    const open = c.targets.filter((t) => !found.sent.some((x) => x.id === t.id) && !found.disabled.includes(t.id));
+    if (open.length && now < c.fireAt + CONFIRM_GIVE_UP_MS) {
+      c.state = "pending";
+      c.checkAt = now + CONFIRM_RETRY_MS;
+      return;
+    }
+    c.state = found.sent.length === c.targets.length ? "sent" : "missing";
+    const text = confirmText(c);
+    if (text)
+      log(run, now, c.state === "sent" ? "info" : "warn", text);
+  } catch (e) {
+    c.state = "unknown";
+    c.error = errMessage(e);
+    delete c.jobId;
+    log(run, now, "info", `Couldn't check Cribl's logs for the alert notification (${errMessage(e)}). Logs shows when Cribl sent it.`);
+  }
+}
+async function checkAlertTargets(run, deps) {
+  const notify = (run.config.alert?.notify ?? []).filter((t) => t.id !== "system_notifications");
+  const now = deps.now();
+  if (!notify.length) {
+    run.targetCheck = { at: now, missing: [] };
+    return;
+  }
+  let have;
+  try {
+    have = await deps.api.notificationTargets();
+  } catch (e) {
+    run.targetCheck = { at: now, missing: [], error: errMessage(e) };
+    return;
+  }
+  const ids = new Set(have.map((t) => t.id));
+  const missing = notify.filter((t) => !ids.has(t.id)).map((t) => t.id);
+  run.targetCheck = { at: now, missing };
+  if (!missing.length)
+    return;
+  const left = (run.config.alert?.notify ?? []).filter((t) => !missing.includes(t.id));
+  log(run, now, "warn", `Alert target ${missing.join(", ")} ${missing.length === 1 ? "no longer exists" : "no longer exist"} in Cribl, so this run's alerts can't reach ${missing.length === 1 ? "it" : "them"}${left.length ? `; they still go to ${left.map((t) => t.id).join(", ")}` : ""}. Pick a target that exists (Run again, or edit the schedule or template).`);
+  if (!left.length) {
+    await deps.api.postSystemMessage({
+      id: `search_splitter_${run.id}_targets`,
+      severity: "warn",
+      time: now,
+      title: "Search Splitter: alert target missing",
+      text: `"${run.config.name}" can't send its alerts: ${missing.join(", ")} no longer exists in Cribl.`
+    }).catch(() => void 0);
+  }
 }
 
 // shared/countCheck.ts
@@ -5312,6 +5452,8 @@ function needsEngine(run) {
     return true;
   if ((run.arrivalCheck?.state === "pending" || run.arrivalCheck?.state === "running") && FINISHED3.has(run.status))
     return true;
+  if ((run.alerted?.confirm?.state === "pending" || run.alerted?.confirm?.state === "running") && FINISHED3.has(run.status))
+    return true;
   if (run.lateCheck?.state === "running" && FINISHED3.has(run.status))
     return true;
   if (run.lateCheck?.state === "pending" && FINISHED3.has(run.status) && run.engine === "browser")
@@ -5321,6 +5463,7 @@ function needsEngine(run) {
 var FINISHED3 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
 var _RunStore = class {
   constructor(kv) {
+    this.prefsRead = /* @__PURE__ */ new Map();
     this.kv = kv;
   }
   settings() {
@@ -5341,12 +5484,24 @@ var _RunStore = class {
     await this.kv.put("settings", s);
     this.settingsRead = void 0;
   }
-  /** One user's own preferences (for example, whether the tour has been dismissed). */
-  async userPrefs(user) {
-    return await this.kv.get(`prefs/${user}`) ?? {};
+  userPrefs(user) {
+    const now = Date.now();
+    const hit = this.prefsRead.get(user);
+    if (hit && now - hit.at < _RunStore.PREFS_TTL_MS)
+      return hit.value.then((p) => structuredClone(p));
+    const value = this.kv.get(`prefs/${user}`).then((p) => p ?? {});
+    const read = { at: now, value };
+    this.prefsRead.set(user, read);
+    value.catch(() => {
+      if (this.prefsRead.get(user) === read)
+        this.prefsRead.delete(user);
+    });
+    return value.then((p) => structuredClone(p));
   }
-  saveUserPrefs(user, prefs) {
-    return this.kv.put(`prefs/${user}`, prefs);
+  async saveUserPrefs(user, prefs) {
+    this.prefsRead.delete(user);
+    await this.kv.put(`prefs/${user}`, prefs);
+    this.prefsRead.set(user, { at: Date.now(), value: Promise.resolve(structuredClone(prefs)) });
   }
   /** The run, migrated to the current schema (shared/migrate.ts). */
   async getRun(id) {
@@ -5546,6 +5701,11 @@ var _RunStore = class {
 };
 var RunStore = _RunStore;
 RunStore.SETTINGS_TTL_MS = 5e3;
+/** One user's own preferences (for example, whether the tour has been dismissed). */
+// One read of a user's prefs is shared for PREFS_TTL_MS (a page asks from several places at once);
+// a failed read is never cached, and a save replaces it. Throws when the prefs can't be read, so
+// callers never save over prefs they couldn't read.
+RunStore.PREFS_TTL_MS = 5e3;
 
 // shared/datasets.ts
 function lakeNameConflict(id, existing) {
@@ -6193,6 +6353,7 @@ async function setupStreamRouting(run, deps) {
               const pending = pendingConflicts(await deps.api.versionStatus(s.group), files);
               if (!pending.length) {
                 s.state = "ready";
+                delete s.broken;
                 delete s.error;
                 s.reused = true;
                 routingRetryDone(s);
@@ -6206,7 +6367,7 @@ async function setupStreamRouting(run, deps) {
               continue;
             }
           }
-          if (!s.written) {
+          if (!s.written || !s.baseVersion) {
             const status = await deps.api.versionStatus(s.group);
             const theirs = pendingConflicts(status, files);
             s.othersInFiles = theirs.length ? theirs : void 0;
@@ -6233,7 +6394,8 @@ async function setupStreamRouting(run, deps) {
             }
             const out = buildLakeOutput(l.datasetId);
             await deps.api.putStreamOutput(s.group, out);
-            (s.createdOutputs ??= []).push(String(out.id));
+            if (!s.createdOutputs?.includes(String(out.id)))
+              (s.createdOutputs ??= []).push(String(out.id));
             log(run, deps.now(), "info", `Added Cribl Lake Destination ${out.id} in Worker Group ${s.group}, writing to Lake dataset ${l.datasetId}. Cleanup removes it after the run unless something else sends to it; the Lake dataset stays (Cleanup page).`);
           }
           if (s.routerId)
@@ -6244,6 +6406,7 @@ async function setupStreamRouting(run, deps) {
           const toCommit = pendingConflicts(await deps.api.versionStatus(s.group), files);
           if (!toCommit.length) {
             s.state = "ready";
+            delete s.broken;
             delete s.error;
             routingRetryDone(s);
             log(run, deps.now(), "warn", `${what[0].toUpperCase()}${what.slice(1)} was already in Stream and committed (perhaps by hand), so there is nothing to commit. If that commit isn't deployed yet, deploy ${s.group} in Stream; the run is starting now.`);
@@ -6260,11 +6423,13 @@ async function setupStreamRouting(run, deps) {
         const live = await deps.api.groupConfigVersion(s.group);
         if (sameVersion(live, s.commit)) {
           s.state = "ready";
+          delete s.broken;
           delete s.error;
           routingRetryDone(s);
           log(run, deps.now(), "info", `Worker Group ${s.group} is running the new Route.`);
         } else if (deps.now() - s.deployedAt > DEPLOY_WAIT_MS) {
           s.state = "ready";
+          delete s.broken;
           delete s.error;
           routingRetryDone(s);
           log(run, deps.now(), "warn", `Worker Group ${s.group} has not reported version ${s.commit.slice(0, 7)} after ${DEPLOY_WAIT_MS / 6e4} minutes (it reports ${live ?? "nothing"}). Starting anyway; events that arrive before its Workers update follow the group's other Routes.`);
@@ -6308,6 +6473,7 @@ async function checkAwaiting(run, s, deps) {
   if (s.baseVersion && (!live || sameVersion(live, s.baseVersion)))
     return;
   s.state = "ready";
+  delete s.broken;
   delete s.awaiting;
   delete s.commitFiles;
   delete s.error;
@@ -6453,26 +6619,93 @@ function reactivateRouting(run) {
   for (const s of run.streamSetup ?? []) {
     if (s.state === "pending" && s.cleanup === "pending")
       continue;
-    s.state = "pending";
-    s.cleanup = "pending";
-    delete s.deployedAt;
-    delete s.commit;
-    delete s.cleanupCommit;
-    delete s.error;
-    delete s.reused;
-    delete s.awaiting;
-    delete s.baseVersion;
-    delete s.othersUndeployed;
-    delete s.cleanupUncommitted;
-    delete s.cleanupBaseVersion;
-    delete s.cleanupWatchUntil;
-    delete s.cleanupCheckAt;
-    delete s.cleanupLiveAt;
-    delete s.removedOutputs;
-    delete s.commitFiles;
-    if (s.shared)
-      delete s.written;
-    routingRetryDone(s);
+    resetSetup(s);
+  }
+}
+function resetSetup(s) {
+  s.state = "pending";
+  s.cleanup = "pending";
+  delete s.deployedAt;
+  delete s.commit;
+  delete s.cleanupCommit;
+  delete s.error;
+  delete s.reused;
+  delete s.awaiting;
+  delete s.baseVersion;
+  delete s.othersUndeployed;
+  delete s.cleanupUncommitted;
+  delete s.cleanupBaseVersion;
+  delete s.cleanupWatchUntil;
+  delete s.cleanupCheckAt;
+  delete s.cleanupLiveAt;
+  delete s.removedOutputs;
+  delete s.commitFiles;
+  delete s.watchAt;
+  if (s.shared)
+    delete s.written;
+  routingRetryDone(s);
+}
+var ROUTE_WATCH_MS = 5 * 6e4;
+async function routingProblem(run, s, deps) {
+  const table = await deps.api.routesTable(s.group);
+  const route = table.routes.find((r) => r.id === s.routeId);
+  if (!route)
+    return `the Route ${s.routeId} is gone from Worker Group ${s.group}`;
+  if (route.disabled === true)
+    return `the Route ${s.routeId} is turned off in Worker Group ${s.group}`;
+  if (!routeInPlace(table, buildRoute(s, run.config.name)))
+    return `the Route ${s.routeId} in Worker Group ${s.group} was changed (its filter, Pipeline or Destination)`;
+  const outputs = await deps.api.streamOutputs(s.group);
+  const ids = new Set(outputs.map((o) => String(o.id)));
+  if (s.routerId && !ids.has(s.routerId))
+    return `the Output Router ${s.routerId} is gone from Worker Group ${s.group}`;
+  const gone = s.outputs.filter((o) => !ids.has(o));
+  if (gone.length)
+    return `Worker Group ${s.group} no longer has the Destination ${gone.join(", ")}`;
+  const chk = checkCriblHttp(await deps.api.streamInput(s.group, CRIBL_HTTP_ID));
+  if (chk.state !== "ok")
+    return chk.text.replace(/\.$/, "");
+  return void 0;
+}
+async function watchRouting(run, deps) {
+  const now = deps.now();
+  for (const s of run.streamSetup ?? []) {
+    if (s.state !== "ready" || s.cleanup !== "pending")
+      continue;
+    if (s.watchAt === void 0) {
+      s.watchAt = now + ROUTE_WATCH_MS;
+      continue;
+    }
+    if (s.watchAt > now)
+      continue;
+    if (deps.canSpend && !deps.canSpend(3))
+      return;
+    s.watchAt = now + ROUTE_WATCH_MS;
+    let problem;
+    try {
+      problem = await routingProblem(run, s, deps);
+    } catch {
+      continue;
+    }
+    if (!problem)
+      continue;
+    resetSetup(s);
+    s.broken = problem;
+    const running = run.status === "running";
+    if (running) {
+      run.status = "paused";
+      run.pausedAt = now;
+    }
+    const text = `${running ? "Paused" : "Delivery on hold"}: ${problem}. Events sent now would be lost. ${running ? "Resume" : "The next step"} checks Stream and sets the Route up again, then waits for you to commit and deploy ${s.group}.`;
+    log(run, now, "warn", text);
+    const notify = run.config.alert?.notify ?? [];
+    if (notify.length) {
+      const r = await queueAlert(deps.api, run, notify, now, { status: running ? "paused" : "on hold", message: `"${run.config.name}" ${running ? "paused" : "on hold"}: ${problem}.` }, deps.markAlertSearches).catch((e) => ({ ready: [], problems: [errMessage(e)] }));
+      if (r.ready.length)
+        log(run, now, "info", `Alert queued for ${r.ready.map((t) => t.id).join(", ")}.`);
+      if (r.problems.length)
+        log(run, now, "warn", `Could not alert ${r.problems.join("; ")}.`);
+    }
   }
 }
 
@@ -6486,7 +6719,8 @@ async function stepRun(input, deps) {
   const lateDue = TERMINAL.has(input.status) && lateRecountDue(input, deps.now());
   const arrival = TERMINAL.has(input.status) && arrivalDue(input, deps.now());
   const restoreChore = restoreChoreDue(input, deps.now());
-  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore)
+  const confirmDue = TERMINAL.has(input.status) && alertConfirmDue(input, deps.now());
+  if (input.status !== "running" && !paused && !sendPending && !cancels && !alertDue && !cleanupDue && !lateDue && !arrival && !restoreChore && !confirmDue)
     return { run: input, changed: false };
   const run = clone(input);
   const before = JSON.stringify(run);
@@ -6499,6 +6733,11 @@ async function stepRun(input, deps) {
       if (!ready)
         return finishAfterAlert(run, before, now, deps);
     }
+    if ((run.status === "running" || run.status === "waiting_to_send" && run.cache?.sendRequested) && run.streamSetup?.length) {
+      await watchRouting(run, deps);
+    }
+    if (run.status === "running" && run.config.alert?.notify?.length && !run.targetCheck)
+      await checkAlertTargets(run, deps);
     if (run.status === "running" && waitingToStart(run, now)) {
       if (!run.log.some((l) => l.message.startsWith("Starts at")))
         log(run, now, "info", `Starts at ${new Date(run.startAt).toISOString().replace("T", " ").slice(0, 16)} UTC.`);
@@ -6576,6 +6815,8 @@ async function stepRun(input, deps) {
     }
     if (TERMINAL.has(run.status) && finishAlertDue(run))
       await raiseAlert(run, deps);
+    if (TERMINAL.has(run.status) && alertConfirmDue(run, deps.now()))
+      await checkAlertSent(run, deps);
     if (restoreChoreDue(run, deps.now()))
       restoreChores(run, deps.now());
     if (TERMINAL.has(run.status) && lateRecountDue(run, deps.now()))

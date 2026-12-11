@@ -1928,6 +1928,11 @@ var CriblApi = class {
   /** A job's metadata: query, time range, status, timestamps. Fields vary by Cribl version. */
   async getJob(id) {
     const res = await this.call(this.job(id));
+    if (res.status === 500) {
+      const st = await this.call(this.job(id, "/status")).catch(() => void 0);
+      if (st?.status === 404)
+        throw new ApiError(404, `Search job ${id} was not found. Cribl Search keeps jobs for a limited time; it may have expired or been deleted.`);
+    }
     if (!res.ok)
       return toError(res);
     const item = (await res.json())?.items?.[0];
@@ -3500,6 +3505,12 @@ function redactUrl(u) {
   return m ? `${m[1]}${m[2] ? "/\u2026" : ""}` : u;
 }
 
+// shared/alertConfirm.ts
+var CONFIRM_AFTER_MS = 2 * 6e4;
+var CONFIRM_RETRY_MS = 2 * 6e4;
+var CONFIRM_GIVE_UP_MS = 12 * 6e4;
+var DISABLED_LOOKBACK_S = 24 * 3600;
+
 // shared/schema.ts
 function splitStages(query) {
   const stages = [];
@@ -3696,7 +3707,7 @@ async function queueAlert(api, run, targets, nowMs2, override, mark) {
   const alert = alertId(run.id, nowMs2);
   const savedId = alertSavedSearchId(alert);
   const fireAt = alertFireAt(nowMs2);
-  const fail2 = (why) => ({ ready: [], problems: [why], savedId, fireAt });
+  const fail2 = (why) => ({ ready: [], problems: [why], alert, savedId, fireAt });
   await mark?.([savedId], nowMs2).catch(() => void 0);
   await api.createDataset(ALERTS_LAKE, ALERTS_DATASET, ALERTS_RETENTION_DAYS, "Search Splitter run alerts, read by the search_splitter_alert_* saved searches.");
   const nowSec = Math.floor(nowMs2 / 1e3);
@@ -3721,7 +3732,7 @@ async function queueAlert(api, run, targets, nowMs2, override, mark) {
       problems.push(`${describeTarget(t2)}: ${errMessage(e)}${notifyHint(e)}`);
     }
   }
-  return { ready, problems, savedId, fireAt };
+  return { ready, problems, alert, savedId, fireAt };
 }
 function notifyHint(e) {
   return e instanceof ApiError && e.status === 403 ? " (the app needs the saved-search and notification grants in config/policies.yml, and notification targets need a license that includes them)" : "";
@@ -4582,6 +4593,8 @@ function needsEngine(run) {
     return true;
   if ((run.arrivalCheck?.state === "pending" || run.arrivalCheck?.state === "running") && FINISHED2.has(run.status))
     return true;
+  if ((run.alerted?.confirm?.state === "pending" || run.alerted?.confirm?.state === "running") && FINISHED2.has(run.status))
+    return true;
   if (run.lateCheck?.state === "running" && FINISHED2.has(run.status))
     return true;
   if (run.lateCheck?.state === "pending" && FINISHED2.has(run.status) && run.engine === "browser")
@@ -4591,6 +4604,7 @@ function needsEngine(run) {
 var FINISHED2 = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
 var _RunStore = class {
   constructor(kv) {
+    this.prefsRead = /* @__PURE__ */ new Map();
     this.kv = kv;
   }
   settings() {
@@ -4611,12 +4625,24 @@ var _RunStore = class {
     await this.kv.put("settings", s);
     this.settingsRead = void 0;
   }
-  /** One user's own preferences (for example, whether the tour has been dismissed). */
-  async userPrefs(user) {
-    return await this.kv.get(`prefs/${user}`) ?? {};
+  userPrefs(user) {
+    const now = Date.now();
+    const hit = this.prefsRead.get(user);
+    if (hit && now - hit.at < _RunStore.PREFS_TTL_MS)
+      return hit.value.then((p) => structuredClone(p));
+    const value = this.kv.get(`prefs/${user}`).then((p) => p ?? {});
+    const read = { at: now, value };
+    this.prefsRead.set(user, read);
+    value.catch(() => {
+      if (this.prefsRead.get(user) === read)
+        this.prefsRead.delete(user);
+    });
+    return value.then((p) => structuredClone(p));
   }
-  saveUserPrefs(user, prefs) {
-    return this.kv.put(`prefs/${user}`, prefs);
+  async saveUserPrefs(user, prefs) {
+    this.prefsRead.delete(user);
+    await this.kv.put(`prefs/${user}`, prefs);
+    this.prefsRead.set(user, { at: Date.now(), value: Promise.resolve(structuredClone(prefs)) });
   }
   /** The run, migrated to the current schema (shared/migrate.ts). */
   async getRun(id) {
@@ -4816,6 +4842,11 @@ var _RunStore = class {
 };
 var RunStore = _RunStore;
 RunStore.SETTINGS_TTL_MS = 5e3;
+/** One user's own preferences (for example, whether the tour has been dismissed). */
+// One read of a user's prefs is shared for PREFS_TTL_MS (a page asks from several places at once);
+// a failed read is never cached, and a save replaces it. Throws when the prefs can't be read, so
+// callers never save over prefs they couldn't read.
+RunStore.PREFS_TTL_MS = 5e3;
 
 // shared/stats.ts
 var median = (xs) => {
@@ -4964,28 +4995,33 @@ function reactivateRouting(run) {
   for (const s of run.streamSetup ?? []) {
     if (s.state === "pending" && s.cleanup === "pending")
       continue;
-    s.state = "pending";
-    s.cleanup = "pending";
-    delete s.deployedAt;
-    delete s.commit;
-    delete s.cleanupCommit;
-    delete s.error;
-    delete s.reused;
-    delete s.awaiting;
-    delete s.baseVersion;
-    delete s.othersUndeployed;
-    delete s.cleanupUncommitted;
-    delete s.cleanupBaseVersion;
-    delete s.cleanupWatchUntil;
-    delete s.cleanupCheckAt;
-    delete s.cleanupLiveAt;
-    delete s.removedOutputs;
-    delete s.commitFiles;
-    if (s.shared)
-      delete s.written;
-    routingRetryDone(s);
+    resetSetup(s);
   }
 }
+function resetSetup(s) {
+  s.state = "pending";
+  s.cleanup = "pending";
+  delete s.deployedAt;
+  delete s.commit;
+  delete s.cleanupCommit;
+  delete s.error;
+  delete s.reused;
+  delete s.awaiting;
+  delete s.baseVersion;
+  delete s.othersUndeployed;
+  delete s.cleanupUncommitted;
+  delete s.cleanupBaseVersion;
+  delete s.cleanupWatchUntil;
+  delete s.cleanupCheckAt;
+  delete s.cleanupLiveAt;
+  delete s.removedOutputs;
+  delete s.commitFiles;
+  delete s.watchAt;
+  if (s.shared)
+    delete s.written;
+  routingRetryDone(s);
+}
+var ROUTE_WATCH_MS = 5 * 6e4;
 
 // shared/engine/exports.ts
 var ENGINE_READY_TIMEOUT_MS = 60 * 6e4;
