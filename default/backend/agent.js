@@ -1658,6 +1658,29 @@ function resultsHeader(text) {
   }
 }
 var ms = (v) => typeof v === "number" && v > 0 ? v : void 0;
+var PROVISIONING_GRACE_MS = 5 * 6e4;
+function provisioningOf(body) {
+  const b = body;
+  const p = b?.pendingComputeNodeStatuses ?? b?.items?.[0]?.pendingComputeNodeStatuses;
+  if (!p)
+    return void 0;
+  if ((p.countCold ?? 0) > 0)
+    return "cold";
+  if ((p.countWarm ?? 0) > 0)
+    return "warm";
+  return void 0;
+}
+function isProvisioningFailure(item) {
+  const errs = item?.errorStateConfig?.errors;
+  return Array.isArray(errs) && errs.some((e) => typeof e?.category === "string" && (e.category === "compute_provisioning_error" || e.category.startsWith("cpe_")));
+}
+var PROVISIONING_FAILED = "Cribl Search couldn't provision compute for this search. This is usually brief: try again in a minute.";
+var ProvisioningError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "ProvisioningError";
+  }
+};
 function jobError(item) {
   const info = item?.completionInfo;
   if (info !== void 0 && info !== null && info !== "")
@@ -1724,22 +1747,35 @@ var CriblApi = class {
     return id;
   }
   async jobStatus(id) {
+    return (await this.jobState(id)).status;
+  }
+  /** A job's status, plus whether Cribl is still provisioning compute for it. */
+  async jobState(id) {
     const res = await this.call(this.job(id, "/status"));
     if (!res.ok)
       return toError(res);
     const body = await res.json();
-    return body?.status ?? body?.items?.[0]?.status ?? "unknown";
+    const status = body?.status ?? body?.items?.[0]?.status ?? "unknown";
+    const provisioning = isTerminalJobStatus(status) ? void 0 : provisioningOf(body);
+    return provisioning ? { status, provisioning } : { status };
   }
   /** Human-readable failure reason for a finished job, if Cribl reports one. */
   async jobFailureReason(id) {
+    return (await this.jobFailure(id)).reason;
+  }
+  /** Why a finished job failed, and whether it was Cribl failing to provision compute. */
+  async jobFailure(id) {
     try {
       const res = await this.call(this.job(id));
       if (!res.ok)
-        return void 0;
-      const info = jobError((await res.json())?.items?.[0]);
-      return info?.slice(0, 400);
+        return { provisioning: false };
+      const item = (await res.json())?.items?.[0];
+      const info = jobError(item)?.slice(0, 400);
+      if (isProvisioningFailure(item))
+        return { reason: info ? `${PROVISIONING_FAILED} Cribl said: ${info}` : PROVISIONING_FAILED, provisioning: true };
+      return { reason: info, provisioning: false };
     } catch {
-      return void 0;
+      return { provisioning: false };
     }
   }
   /** Total events the job returned, from the results header. */
@@ -1837,30 +1873,56 @@ var CriblApi = class {
   async waitForJob(id, opts = {}) {
     const { timeoutMs = 9e4, pollMs = 1e3, isCurrent = () => true } = opts;
     const t0 = Date.now();
-    for (let first = true; ; first = false) {
-      if (!first || opts.firstPollDelay)
-        await new Promise((r) => setTimeout(r, pollMs));
-      if (!isCurrent())
-        return false;
-      const st = await this.jobStatus(id);
-      if (isTerminalJobStatus(st)) {
-        if (st !== "completed")
-          throw new Error(await this.jobFailureReason(id) ?? `The search ${st}.`);
-        return true;
+    let provisioned = 0;
+    let last = t0;
+    let shown;
+    const show = (p) => {
+      if (p === shown)
+        return;
+      shown = p;
+      opts.onProvisioning?.(p);
+      this.onProvisioning?.(id, p);
+    };
+    try {
+      for (let first = true; ; first = false) {
+        if (!first || opts.firstPollDelay)
+          await new Promise((r) => setTimeout(r, pollMs));
+        if (!isCurrent())
+          return false;
+        const { status: st, provisioning } = await this.jobState(id);
+        const now = Date.now();
+        if (provisioning)
+          provisioned += now - last;
+        last = now;
+        show(provisioning);
+        if (isTerminalJobStatus(st)) {
+          if (st !== "completed") {
+            const f = await this.jobFailure(id);
+            const reason = f.reason ?? `The search ${st}.`;
+            throw f.provisioning ? new ProvisioningError(reason) : new Error(reason);
+          }
+          return true;
+        }
+        if (now - t0 - Math.min(provisioned, PROVISIONING_GRACE_MS) > timeoutMs)
+          throw new Error(opts.timeoutMessage ?? `The search took longer than ${Math.round(timeoutMs / 1e3)} seconds.`);
       }
-      if (Date.now() - t0 > timeoutMs)
-        throw new Error(opts.timeoutMessage ?? `The search took longer than ${Math.round(timeoutMs / 1e3)} seconds.`);
+    } finally {
+      show(void 0);
     }
   }
   /** Runs a short search and waits for it (UI helpers only). Cancels it on failure or timeout. */
   async runAndWait(query, earliest, latest, limit, timeoutMs = 9e4, pollMs = 1e3) {
-    const id = await this.createJob(query, earliest, latest);
-    try {
-      await this.waitForJob(id, { timeoutMs, pollMs });
-      return await this.results(id, limit);
-    } catch (e) {
-      await this.cancelJob(id);
-      throw e;
+    for (let attempt = 1; ; attempt++) {
+      const id = await this.createJob(query, earliest, latest);
+      try {
+        await this.waitForJob(id, { timeoutMs, pollMs });
+        return await this.results(id, limit);
+      } catch (e) {
+        await this.cancelJob(id);
+        if (e instanceof ProvisioningError && attempt < 2)
+          continue;
+        throw e;
+      }
     }
   }
   /** A job's metadata: query, time range, status, timestamps. Fields vary by Cribl version. */
@@ -1905,17 +1967,34 @@ var CriblApi = class {
     if (!res.ok && res.status !== 404)
       await toError(res);
   }
+  /**
+   * Cancels a job and waits briefly until Cribl reports it ended. Returns its last status ('gone' when
+   * Cribl no longer has it), so callers can say truthfully whether it stopped.
+   */
+  async cancelAndWait(id, waitMs = 8e3, pollMs = 1e3) {
+    const read = () => this.jobStatus(id).catch((e) => e instanceof ApiError && e.status === 404 ? "gone" : "unknown");
+    let status = await read();
+    if (status === "gone" || isTerminalJobStatus(status))
+      return status;
+    await this.cancelJob(id);
+    for (const t0 = Date.now(); ; ) {
+      status = await read();
+      if (status === "gone" || isTerminalJobStatus(status) || Date.now() - t0 >= waitMs)
+        return status;
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+  }
   /** Asks Cribl to cancel a job. True when it accepted, or the job is already gone or finished. */
   async cancelJob(id) {
     try {
       const res = await this.call(this.job(id, "/cancel"), { method: "POST" });
       if (res.ok || res.status === 404)
         return true;
-      if (res.status === 400 || res.status === 409) {
-        const status = await this.jobStatus(id).catch(() => void 0);
-        return !!status && isTerminalJobStatus(status);
+      try {
+        return isTerminalJobStatus(await this.jobStatus(id));
+      } catch (e) {
+        return e instanceof ApiError && e.status === 404;
       }
-      return false;
     } catch {
       return false;
     }
@@ -3593,7 +3672,10 @@ function resetChunk(c) {
     "writtenCount",
     "progress",
     "bytesRead",
-    "eventsScanned"
+    "eventsScanned",
+    "provisioning",
+    "provisionedMs",
+    "provisionCheckedAt"
   ]) {
     delete c[k];
   }
@@ -3601,9 +3683,11 @@ function resetChunk(c) {
 var CREATE_RETRY_MS = 15 * 6e4;
 
 // shared/engine/chunks.ts
-function rememberCancel(run, jobId) {
+function rememberCancel(run, jobId, now = Date.now()) {
   run.pendingCancels = [.../* @__PURE__ */ new Set([...run.pendingCancels ?? [], jobId])].slice(-200);
+  run.pendingCancelSince = { ...run.pendingCancelSince, [jobId]: run.pendingCancelSince?.[jobId] ?? now };
 }
+var CANCEL_GIVE_UP_MS = 15 * 6e4;
 var TERMINAL = /* @__PURE__ */ new Set(["completed", "completed_with_errors", "failed", "canceled"]);
 var THROTTLE_RECOVER_MS = 2 * 6e4;
 
@@ -5006,9 +5090,9 @@ async function applyCommand(input, cmd, deps2) {
     case "stop": {
       const cancel = async (id) => {
         if (deps2.canSpend && !deps2.canSpend(1))
-          rememberCancel(run, id);
+          rememberCancel(run, id, now);
         else if (!await deps2.api.cancelJob(id))
-          rememberCancel(run, id);
+          rememberCancel(run, id, now);
       };
       for (const c of run.chunks) {
         if (c.jobId && (c.status === "running" || c.status === "launching"))
