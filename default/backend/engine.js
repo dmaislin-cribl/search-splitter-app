@@ -7901,10 +7901,17 @@ async function applyCommand(input, cmd, deps) {
       break;
     }
     case "resendAlert": {
-      if (!TERMINAL.has(run.status) || !run.config.alert?.notify?.length || run.alertResend)
+      const notify = (cmd.notify ?? run.config.alert?.notify ?? []).filter((t) => t.id).map((t) => t.type === "smtp" ? { ...t, to: normalizeRecipients(t.to) } : t);
+      if (!TERMINAL.has(run.status) || !notify.length || validateNotify(notify).length || run.alertResend)
         break;
+      const before = run.config.alert?.notify ?? [];
+      const changed = !!cmd.notify && notifyKey2(before) !== notifyKey2(notify);
+      if (changed) {
+        run.config = { ...run.config, alert: { ...run.config.alert ?? { events: [] }, notify } };
+        log(run, now, "info", `${cmd.by ?? "Someone"} changed the alert targets${before.length ? ` from ${before.map(describeTarget).join(", ")}` : ""} to ${notify.map(describeTarget).join(", ")}.`);
+      }
       run.alertResend = { at: now, ...cmd.by ? { by: cmd.by } : {} };
-      log(run, now, "info", `${cmd.by ?? "Someone"} asked to send the alert again, to ${run.config.alert.notify.map((t) => t.id).join(", ")}.`);
+      log(run, now, "info", `${cmd.by ?? "Someone"} asked to send the alert again, to ${notify.map((t) => t.id).join(", ")}.`);
       break;
     }
     case "cleanupStream": {
@@ -7992,6 +7999,9 @@ async function applyCommand(input, cmd, deps) {
     run.activatedAt = now;
   run.updatedAt = now;
   return run;
+}
+function notifyKey2(t) {
+  return JSON.stringify(t.map((x) => [x.id, x.type ?? "", normalizeRecipients(x.to)]));
 }
 
 // shared/driver.ts
